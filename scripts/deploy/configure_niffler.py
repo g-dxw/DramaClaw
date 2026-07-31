@@ -38,7 +38,7 @@ def main() -> int:
         embedding_batch_size=int(cfg.get("embedding_batch_size", 10) or 10),
         activate=True,
     )
-    print("Niffler gateway configured:", result.get("mode"))
+    print("Niffler gateway configured:", result.get("baseUrl"), "| apiKey set:", bool(result.get("apiKey")))
     return 0
 
 
