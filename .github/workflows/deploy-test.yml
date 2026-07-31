@@ -19,7 +19,7 @@ permissions:
   contents: read
 
 env:
-  DEPLOY_DIR: /home/niffler-test-deploy/dramaclaw
+  DEPLOY_DIR: /opt/dramaclaw
   TEST01_HOST: ${{ secrets.TEST01_HOST || '123.253.224.101' }}
   TEST01_USERNAME: ${{ secrets.TEST01_USERNAME || 'niffler-test-deploy' }}
   TEST01_PORT: ${{ secrets.TEST01_PORT || '22' }}
