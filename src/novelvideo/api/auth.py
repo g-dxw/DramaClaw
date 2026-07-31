@@ -50,6 +50,10 @@ async def _verify_browser_session(raw_cookie: str | None) -> dict:
         if exc.reason == AuthFailureReason.MISSING:
             detail = exc.detail or "Missing session or agent token"
             raise HTTPException(status_code=401, detail=detail)
+        if exc.reason == AuthFailureReason.USER_SUSPENDED:
+            raise HTTPException(status_code=403, detail=exc.detail or "Niffler user is disabled")
+        if exc.reason in {AuthFailureReason.REVOKED, AuthFailureReason.EXPIRED}:
+            raise HTTPException(status_code=424, detail=exc.detail or "Please rebind DramaClaw")
         raise HTTPException(status_code=401, detail="Invalid session")
 
 

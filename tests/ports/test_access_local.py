@@ -31,6 +31,6 @@ async def test_allow_all_project_access_returns_owner_semantics() -> None:
         owner_id="u1",
     )
 
-    assert principals == [Principal("user", "local")]
+    assert principals == [Principal("user", "u1")]
     assert role == "owner"
     assert count == 1

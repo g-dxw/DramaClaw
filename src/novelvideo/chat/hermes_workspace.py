@@ -140,8 +140,19 @@ def _newapi_base_url() -> str:
 
 def effective_gateway_fingerprint() -> str:
     """Return a non-secret fingerprint of the gateway used by new Hermes workers."""
-    api_key, base_url = _effective_newapi_gateway()
-    material = f"{base_url}\n{api_key}".encode("utf-8")
+    from novelvideo.model_gateway_settings import (
+        get_effective_newapi_config,
+        get_niffler_settings,
+    )
+    from novelvideo.official_defaults import OFFICIAL_NEWAPI_BASE_URL
+
+    gateway = get_effective_newapi_config(
+        official_base_url=OFFICIAL_NEWAPI_BASE_URL,
+        official_api_key=os.environ.get("NEWAPI_API_KEY", ""),
+    )
+    api_key, base_url = gateway.api_key, gateway.base_url
+    routing = get_niffler_settings() if gateway.mode == "niffler" else {}
+    material = f"{base_url}\n{api_key}\n{routing}".encode("utf-8")
     return hashlib.sha256(material).hexdigest()
 
 
@@ -151,11 +162,14 @@ def effective_gateway_credentials() -> tuple[str, str]:
 
 
 def _hermes_model_default() -> str:
-    return _root_value(
+    configured = _root_value(
         "HERMES_MODEL",
         "HERMES_MODEL_DEFAULT",
         "DRAMACLAW_HERMES_MODEL",
     ) or _DEFAULT_HERMES_MODEL
+    from novelvideo.config import get_newapi_text_model_name
+
+    return get_newapi_text_model_name("HERMES_MODEL", configured)
 
 
 def _hermes_model_api_mode() -> str:

@@ -137,9 +137,47 @@ def _clean_env_value(name: str | None) -> str | None:
 
 def get_newapi_text_model_name(model_env: str, default_model: str) -> str:
     """Return the logical newAPI text model for a path-specific task."""
-    return _clean_env_value(model_env) or DEFAULT_TEXT_MODEL_BY_ENV.get(
+    configured = _clean_env_value(model_env) or DEFAULT_TEXT_MODEL_BY_ENV.get(
         model_env, default_model
     )
+    try:
+        gateway = get_effective_newapi_gateway_config()
+    except Exception:
+        return configured
+    if gateway.mode != "niffler":
+        return configured
+    from novelvideo.model_gateway_settings import resolve_niffler_model
+
+    # A migrated/unconfigured CE install must remain importable so the settings
+    # page can be opened. Once Niffler credentials exist, missing routing is a
+    # hard preflight error and no legacy DramaClaw alias is sent upstream.
+    if not gateway.base_url or not gateway.api_key:
+        return configured
+
+    vision_slots = {
+        "GLOBAL_VIDEO_OPTIMIZER_MODEL",
+        "KEYFRAME_PROMPT_MODEL",
+        "GLOBAL_VIDEO_IDENTITY_DETECTOR_MODEL",
+        "FREEZONE_VISION_MODEL",
+        "STYLE_ANALYZER_MODEL",
+    }
+    return resolve_niffler_model(
+        category="vision" if model_env in vision_slots else "text",
+        slot=model_env,
+    )
+
+
+def resolve_gateway_media_model(category: str, requested_model: str) -> str:
+    """Resolve a media model at the effective gateway boundary."""
+    clean_model = str(requested_model or "").strip()
+    gateway = get_effective_newapi_gateway_config()
+    if gateway.mode != "niffler":
+        return clean_model
+    if not gateway.base_url or not gateway.api_key:
+        return clean_model
+    from novelvideo.model_gateway_settings import resolve_niffler_model
+
+    return resolve_niffler_model(category=category, slot=clean_model)
 
 
 def _get_newapi_text_model_profile(model_name: str):
@@ -242,9 +280,27 @@ def get_newapi_text_pydantic_model(
     timeout_seconds_override: float | None = None,
 ):
     """Create a PydanticAI OpenAI-compatible model that routes through newAPI."""
-    model_name = str(model_name_override or "").strip() or get_newapi_text_model_name(
-        model_env, default_model
-    )
+    explicit_model = str(model_name_override or "").strip()
+    if explicit_model:
+        gateway = get_effective_newapi_gateway_config()
+        if gateway.mode == "niffler" and gateway.base_url and gateway.api_key:
+            from novelvideo.model_gateway_settings import resolve_niffler_model
+
+            vision_slots = {
+                "GLOBAL_VIDEO_OPTIMIZER_MODEL",
+                "KEYFRAME_PROMPT_MODEL",
+                "GLOBAL_VIDEO_IDENTITY_DETECTOR_MODEL",
+                "FREEZONE_VISION_MODEL",
+                "STYLE_ANALYZER_MODEL",
+            }
+            model_name = resolve_niffler_model(
+                category="vision" if model_env in vision_slots else "text",
+                slot=model_env,
+            )
+        else:
+            model_name = explicit_model
+    else:
+        model_name = get_newapi_text_model_name(model_env, default_model)
     api_key, base_url = get_newapi_runtime_credentials(
         env_api_key="MODEL_API_KEY",
         env_base_url="MODEL_BASE_URL",
@@ -1167,10 +1223,11 @@ def _image_provider_config(
         }
     if provider == "newapi":
         gateway = get_effective_newapi_gateway_config()
+        requested_model = model or NEWAPI_IMAGE_MODEL
         return {
             "provider": provider,
             "api_key": gateway.api_key,
-            "model": model or NEWAPI_IMAGE_MODEL,
+            "model": resolve_gateway_media_model("image", requested_model),
             "base_url": gateway.base_url,
         }
 

@@ -1795,12 +1795,14 @@ class NewApiVideoGenerator(VideoGeneratorBase):
             NEWAPI_VIDEO_MODEL,
             NEWAPI_VIDEO_RESOLUTION,
             get_effective_newapi_gateway_config,
+            resolve_gateway_media_model,
         )
 
         gateway = get_effective_newapi_gateway_config()
         self.api_key = api_key if api_key is not None else gateway.api_key
         self.base_url = (endpoint or gateway.base_url).rstrip("/")
         self.model = model or NEWAPI_VIDEO_MODEL
+        self.request_model = resolve_gateway_media_model("video", self.model)
         self.resolution = resolution or NEWAPI_VIDEO_RESOLUTION
         self.model_params = model_params or {}
         self.request_schema = request_schema or {}
@@ -1995,7 +1997,7 @@ class NewApiVideoGenerator(VideoGeneratorBase):
         references: object,
         log: Callable[[str], None],
     ) -> None:
-        """Populate the stable DramaClaw-to-RelayClaw video media protocol."""
+        """Populate the stable OpenAI-compatible video media protocol."""
 
         normalized_mode = {
             "textToVideo": "text_to_video",
@@ -2497,7 +2499,7 @@ class NewApiVideoGenerator(VideoGeneratorBase):
             "generate_audio": bool(self.generate_audio),
         }
         payload: dict[str, object] = {
-            "model": self.model,
+            "model": self.request_model,
             "prompt": prompt,
             "seconds": str(duration),
             "metadata": metadata,

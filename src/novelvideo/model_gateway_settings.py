@@ -1,6 +1,6 @@
 """Runtime model gateway settings.
 
-CE persists the selected official or bundled-NewAPI gateway in local settings,
+CE persists the selected Niffler or bundled-NewAPI gateway in local settings,
 which are its sole runtime credential source. EE has a control-plane DSN and
 keeps its deployment environment as the sole credential source.
 """
@@ -25,9 +25,11 @@ from novelvideo.official_defaults import (
 from novelvideo.shared.runtime_env import is_ce_effective
 from novelvideo.sqlite_pragmas import configure_sqlite_connection
 
-MODE_OFFICIAL = "official"
+MODE_OFFICIAL = "official"  # Legacy project binding only; no longer user-selectable in CE.
+MODE_NIFFLER = "niffler"
 MODE_CUSTOM = "custom"
-VALID_MODES = {MODE_OFFICIAL, MODE_CUSTOM}
+VALID_MODES = {MODE_NIFFLER, MODE_CUSTOM}
+NIFFLER_MODEL_CATEGORIES = {"text", "vision", "image", "video", "audio"}
 PLACEHOLDER_API_KEYS = {
     "your_newapi_token",
     "your_model_api_key",
@@ -93,15 +95,17 @@ def normalize_api_key(value: str | None) -> str:
 
 def normalize_gateway_mode(value: str | None) -> str:
     mode = str(value or "").strip().lower()
-    return mode if mode in VALID_MODES else MODE_OFFICIAL
+    if mode == MODE_OFFICIAL:
+        return MODE_NIFFLER
+    return mode if mode in VALID_MODES else MODE_NIFFLER
 
 
 def normalize_relay_base_url(value: str | None) -> str:
     base = str(value or "").strip().rstrip("/")
     if not base:
         return ""
-    if base.endswith("/v1"):
-        return base
+    while base.endswith("/v1"):
+        base = base[:-3].rstrip("/")
     return f"{base}/v1"
 
 
@@ -170,6 +174,21 @@ def _write_many(values: dict[str, str]) -> None:
         conn.close()
 
 
+def _delete_settings(keys: list[str]) -> None:
+    if not keys:
+        return
+    conn = _connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.executemany("DELETE FROM runtime_settings WHERE key = ?", [(key,) for key in keys])
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
 def set_model_gateway_mode(mode: str) -> None:
     _write_many({"model_gateway_mode": normalize_gateway_mode(mode)})
 
@@ -185,6 +204,133 @@ def save_official_newapi_key(
     if activate:
         values["model_gateway_mode"] = MODE_OFFICIAL
     _write_many(values)
+
+
+def _normalize_niffler_defaults(value: dict[str, Any] | None) -> dict[str, str]:
+    normalized: dict[str, str] = {}
+    for category, model in (value or {}).items():
+        clean_category = str(category or "").strip().lower()
+        clean_model = str(model or "").strip()
+        if clean_category in NIFFLER_MODEL_CATEGORIES and clean_model:
+            normalized[clean_category] = clean_model
+    return normalized
+
+
+def _normalize_niffler_overrides(value: dict[str, Any] | None) -> dict[str, str]:
+    normalized: dict[str, str] = {}
+    for slot, model in (value or {}).items():
+        clean_slot = str(slot or "").strip()
+        clean_model = str(model or "").strip()
+        if clean_slot and clean_model:
+            normalized[clean_slot] = clean_model
+    return normalized
+
+
+def save_niffler_gateway(
+    *,
+    base_url: str,
+    api_key: str,
+    defaults: dict[str, Any] | None = None,
+    overrides: dict[str, Any] | None = None,
+    embedding_model: str = "",
+    embedding_dimensions: int | str = 0,
+    embedding_batch_size: int | str = 10,
+    activate: bool = True,
+) -> dict[str, Any]:
+    clean_base_url = normalize_relay_base_url(base_url)
+    clean_api_key = normalize_api_key(api_key)
+    normalized_defaults = _normalize_niffler_defaults(defaults)
+    normalized_overrides = _normalize_niffler_overrides(overrides)
+    if not clean_base_url:
+        raise ValueError("baseUrl is required")
+    if not clean_api_key:
+        raise ValueError("apiKey is required")
+    if not normalized_defaults.get("text"):
+        raise ValueError("defaults.text is required")
+    dimensions = _int_setting(str(embedding_dimensions), 0)
+    batch_size = _int_setting(str(embedding_batch_size), 10)
+    clean_embedding_model = str(embedding_model or "").strip()
+    if clean_embedding_model and dimensions <= 0:
+        raise ValueError("embeddingDimensions must be positive")
+    if batch_size <= 0:
+        raise ValueError("embeddingBatchSize must be positive")
+    values = {
+        "niffler_base_url": clean_base_url,
+        "niffler_api_key": clean_api_key,
+        "niffler_model_defaults": json.dumps(
+            normalized_defaults, ensure_ascii=False, separators=(",", ":")
+        ),
+        "niffler_model_overrides": json.dumps(
+            normalized_overrides, ensure_ascii=False, separators=(",", ":")
+        ),
+        "niffler_embedding_model": clean_embedding_model,
+        "niffler_embedding_dimensions": str(dimensions if clean_embedding_model else ""),
+        "niffler_embedding_batch_size": str(batch_size),
+    }
+    if activate:
+        values["model_gateway_mode"] = MODE_NIFFLER
+    _write_many(values)
+    _delete_settings(["official_newapi_api_key"])
+    return get_niffler_settings()
+
+
+def _decode_string_map(value: str | None) -> dict[str, str]:
+    if not value:
+        return {}
+    try:
+        raw = json.loads(value)
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        str(key).strip(): str(item).strip()
+        for key, item in raw.items()
+        if str(key).strip() and str(item).strip()
+    }
+
+
+def get_niffler_settings() -> dict[str, Any]:
+    settings = _read_all()
+    return {
+        "baseUrl": normalize_relay_base_url(settings.get("niffler_base_url", "")),
+        "apiKey": normalize_api_key(settings.get("niffler_api_key", "")),
+        "defaults": _normalize_niffler_defaults(
+            _decode_string_map(settings.get("niffler_model_defaults"))
+        ),
+        "overrides": _normalize_niffler_overrides(
+            _decode_string_map(settings.get("niffler_model_overrides"))
+        ),
+        "embedding": {
+            "model": str(settings.get("niffler_embedding_model", "")).strip(),
+            "dimensions": _int_setting(settings.get("niffler_embedding_dimensions"), 0),
+            "batchSize": _int_setting(settings.get("niffler_embedding_batch_size"), 10),
+        },
+    }
+
+
+def resolve_niffler_model(
+    *,
+    category: str,
+    slot: str = "",
+) -> str:
+    config = get_niffler_settings()
+    clean_slot = str(slot or "").strip()
+    selected_models = {
+        str(model or "").strip()
+        for model in [*config["defaults"].values(), *config["overrides"].values()]
+        if str(model or "").strip()
+    }
+    if clean_slot and clean_slot in selected_models:
+        return clean_slot
+    if clean_slot:
+        selected = str(config["overrides"].get(clean_slot) or "").strip()
+        if selected:
+            return selected
+    selected = str(config["defaults"].get(str(category or "").strip().lower()) or "").strip()
+    if selected:
+        return selected
+    raise RuntimeError(f"Niffler {category} model is not configured")
 
 
 def save_custom_newapi_gateway(
@@ -497,7 +643,12 @@ def save_media_relay_config(
 
 def get_model_gateway_settings() -> dict[str, str]:
     data = _read_all()
-    data.setdefault("model_gateway_mode", MODE_OFFICIAL)
+    if str(data.get("model_gateway_mode") or "").strip().lower() == MODE_OFFICIAL:
+        _write_many({"model_gateway_mode": MODE_NIFFLER})
+        _delete_settings(["official_newapi_api_key"])
+        data["model_gateway_mode"] = MODE_NIFFLER
+        data.pop("official_newapi_api_key", None)
+    data.setdefault("model_gateway_mode", MODE_NIFFLER)
     return data
 
 
@@ -546,12 +697,18 @@ def get_ce_newapi_config_for_mode(mode: str) -> EffectiveNewApiConfig:
             base_url=normalize_relay_base_url(settings.get("custom_newapi_base_url", "")),
             api_key=normalize_api_key(settings.get("custom_newapi_api_key", "")),
         )
-    db_official_api_key = normalize_api_key(settings.get("official_newapi_api_key", ""))
+    niffler = get_niffler_settings()
+    session_key = ""
+    try:
+        from novelvideo.ports.local.auth import current_niffler_api_key
+        session_key = current_niffler_api_key()
+    except Exception:
+        session_key = ""
     return EffectiveNewApiConfig(
-        mode=MODE_OFFICIAL,
-        source="official",
-        base_url=normalize_relay_base_url(OFFICIAL_NEWAPI_BASE_URL),
-        api_key=db_official_api_key,
+        mode=MODE_NIFFLER,
+        source=MODE_NIFFLER,
+        base_url=str(niffler["baseUrl"]),
+        api_key=session_key or str(niffler["apiKey"]),
     )
 
 
@@ -679,6 +836,21 @@ def get_effective_cognee_embedding_config(
         gateway = get_effective_newapi_config()
         if gateway.mode == MODE_CUSTOM:
             saved = get_newapi_embedding_model_config()
+        elif gateway.mode == MODE_NIFFLER:
+            niffler = get_niffler_settings()
+            embedding = niffler["embedding"]
+            model = str(embedding.get("model") or "").strip()
+            dimensions = int(embedding.get("dimensions") or 0)
+            if model and dimensions > 0:
+                return EffectiveCogneeEmbeddingConfig(
+                    source="database",
+                    provider=MODE_NIFFLER,
+                    model=model,
+                    dimensions=str(dimensions),
+                    upstream_provider=MODE_NIFFLER,
+                    upstream_model=model,
+                    batch_size=str(int(embedding.get("batchSize") or 10)),
+                )
     if saved:
         saved_batch_size = str(
             saved.get("batchSize")
@@ -738,32 +910,19 @@ def build_model_gateway_status(
 ) -> dict[str, Any]:
     uses_ce_settings = _uses_ce_gateway_settings()
     settings = get_model_gateway_settings() if uses_ce_settings else {}
-    official_base_url_value = normalize_relay_base_url(
-        OFFICIAL_NEWAPI_BASE_URL
-        if uses_ce_settings
-        else (
-            os.environ.get("NEWAPI_BASE_URL", "")
-            or official_base_url
-            or OFFICIAL_NEWAPI_BASE_URL
-        )
-    )
-    env_official_api_key = (
-        ""
-        if uses_ce_settings
-        else normalize_api_key(
+    niffler = get_niffler_settings() if uses_ce_settings else {
+        "baseUrl": normalize_relay_base_url(
+            os.environ.get("NEWAPI_BASE_URL", "") or official_base_url or ""
+        ),
+        "apiKey": normalize_api_key(
             official_api_key
             if official_api_key is not None
             else os.environ.get("NEWAPI_API_KEY", "")
-        )
-    )
-    db_official_api_key = (
-        normalize_api_key(settings.get("official_newapi_api_key", ""))
-        if uses_ce_settings
-        else ""
-    )
-    official_api_key_value = (
-        db_official_api_key if uses_ce_settings else env_official_api_key
-    )
+        ),
+        "defaults": {},
+        "overrides": {},
+        "embedding": {"model": "", "dimensions": 0, "batchSize": 10},
+    }
     custom_base_url = (
         normalize_relay_base_url(settings.get("custom_newapi_base_url", ""))
         if uses_ce_settings
@@ -778,24 +937,35 @@ def build_model_gateway_status(
         official_base_url=official_base_url,
         official_api_key=official_api_key,
     )
+    effective_configured = bool(effective.base_url and effective.api_key)
+    if effective.mode == MODE_NIFFLER:
+        try:
+            from novelvideo.ports.local.auth import current_niffler_api_key
+            session_key = current_niffler_api_key()
+            if session_key:
+                effective = EffectiveNewApiConfig(effective.mode, effective.source, effective.base_url, session_key)
+        except Exception:
+            pass
+        effective_configured = bool(effective_configured and niffler["defaults"].get("text"))
     return {
         "mode": effective.mode,
         "effective": {
             "source": effective.source,
             "baseUrl": effective.base_url,
             "apiKeyPreview": mask_secret(effective.api_key),
-            "configured": bool(effective.base_url and effective.api_key),
+            "configured": effective_configured,
         },
-        "official": {
-            "baseUrl": official_base_url_value,
-            "apiKeyPreview": mask_secret(official_api_key_value),
-            "configured": bool(official_base_url_value and official_api_key_value),
-            "source": "database" if uses_ce_settings else "environment",
-            "environment": {
-                "baseUrl": official_base_url_value,
-                "apiKeyPreview": mask_secret(env_official_api_key),
-                "configured": bool(official_base_url_value and env_official_api_key),
-            },
+        "niffler": {
+            "baseUrl": niffler["baseUrl"],
+            "apiKeyPreview": mask_secret(str(niffler["apiKey"])),
+            "configured": bool(
+                niffler["baseUrl"]
+                and niffler["apiKey"]
+                and niffler["defaults"].get("text")
+            ),
+            "defaults": niffler["defaults"],
+            "overrides": niffler["overrides"],
+            "embedding": niffler["embedding"],
         },
         "custom": {
             "baseUrl": custom_base_url,

@@ -61,6 +61,7 @@ def _ce_client(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> TestClient:
     monkeypatch.setenv("REDIS_URL", "")
     monkeypatch.setenv("ST_EDITION", "ce")
     monkeypatch.setenv("ST_LOCAL_USERNAME", "local")
+    monkeypatch.setenv("DRAMACLAW_AUTH_REQUIRED", "0")
     for module_name in list(sys.modules):
         if module_name == "novelvideo.api" or module_name.startswith("novelvideo.api."):
             sys.modules.pop(module_name)
@@ -93,6 +94,8 @@ def test_ce_auth_me_logout_and_project_crud_contract(
                 "role": "owner",
                 "credit_balance": 0,
                 "credential_kind": "user",
+                "niffler_user_id": "local",
+                "niffler_binding_status": "legacy_local",
                 "current_scope_kind": None,
                 "current_project_id": None,
                 "scopes": None,
@@ -106,11 +109,11 @@ def test_ce_auth_me_logout_and_project_crud_contract(
         assert "Max-Age=0" in logout.headers["set-cookie"]
 
         login = client.post("/api/v1/auth/login", json={"username": "local", "password": "x"})
-        assert login.status_code == 404
+        assert login.status_code in {401, 502}
 
         openapi = client.get("/openapi.json")
         assert openapi.status_code == 200
-        assert "/api/v1/auth/login" not in openapi.json()["paths"]
+        assert "/api/v1/auth/login" in openapi.json()["paths"]
 
         created = client.post("/api/v1/projects", json={"name": "demo"})
         assert created.status_code == 200

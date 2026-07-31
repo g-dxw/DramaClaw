@@ -491,6 +491,7 @@ async def _write_newapi_audio_speech(
     import httpx
 
     from novelvideo.config import get_newapi_runtime_credentials
+    from novelvideo.config import resolve_gateway_media_model
 
     key, resolved_base_url = get_newapi_runtime_credentials(
         api_key_override=api_key,
@@ -501,7 +502,7 @@ async def _write_newapi_audio_speech(
         raise RuntimeError("NEWAPI_API_KEY is required for NewAPI audio generation")
 
     body: dict[str, Any] = {
-        "model": str(model or "").strip(),
+        "model": resolve_gateway_media_model("audio", str(model or "").strip()),
         "input": str(input_text or ""),
         "response_format": str(response_format or "mp3").strip() or "mp3",
     }

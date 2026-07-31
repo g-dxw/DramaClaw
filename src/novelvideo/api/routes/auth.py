@@ -3,6 +3,7 @@
 import logging
 
 from fastapi import APIRouter, Depends, Request, Response
+from pydantic import BaseModel
 from fastapi.responses import JSONResponse
 
 from novelvideo.api.auth import (
@@ -17,6 +18,11 @@ router = APIRouter()
 logger = logging.getLogger("novelvideo.api.auth")
 
 _COOKIE_MAX_AGE_SECONDS = 7 * 24 * 60 * 60
+
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
 
 
 def _cookie_secure() -> bool:
@@ -64,6 +70,25 @@ async def logout(request: Request):
     return response
 
 
+@router.post("/auth/login")
+async def login(body: LoginRequest, response: Response):
+    """Authenticate through Niffler and issue a DramaClaw HttpOnly session."""
+    try:
+        session_id, user = await get_auth_port().login(body.username, body.password)
+    except Exception as exc:
+        from novelvideo.ports.auth_contract import AuthError
+        if isinstance(exc, AuthError):
+            from fastapi import HTTPException
+            status = 403 if exc.reason.value == "suspended" else 401
+            raise HTTPException(status_code=status, detail=exc.detail or "Niffler login failed") from exc
+        logger.warning("Niffler login proxy failed", exc_info=True)
+        from fastapi import HTTPException
+        raise HTTPException(status_code=502, detail="Niffler authentication service unavailable") from exc
+    output = JSONResponse({"ok": True, "data": user})
+    _set_auth_cookie(output, session_id)
+    return output
+
+
 @router.get("/auth/me")
 async def me(user: dict = Depends(get_api_user)):
     credit_balance = 0
@@ -82,6 +107,8 @@ async def me(user: dict = Depends(get_api_user)):
                 "role": user["role"],
                 "credit_balance": credit_balance,
                 "credential_kind": user.get("credential_kind") or "user",
+                "niffler_user_id": user.get("niffler_user_id") or user.get("id"),
+                "niffler_binding_status": "active" if user.get("niffler_user_id") else "legacy_local",
                 "current_scope_kind": user.get("current_scope_kind"),
                 "current_project_id": user.get("current_project_id"),
                 "scopes": user.get("scopes"),

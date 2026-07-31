@@ -116,6 +116,7 @@ class IndexTTS2FalClient:
             INDEXTTS2_PROVIDER,
             INDEXTTS2_TIMEOUT_SECONDS,
             get_effective_newapi_gateway_config,
+            resolve_gateway_media_model,
         )
 
         self.provider = (provider if provider is not None else INDEXTTS2_PROVIDER).strip().lower()
@@ -125,7 +126,9 @@ class IndexTTS2FalClient:
             gateway = get_effective_newapi_gateway_config()
             self.api_key = api_key if api_key is not None else gateway.api_key
             self.endpoint = endpoint or gateway.base_url
-            self.model = model or INDEXTTS2_NEWAPI_MODEL
+            self.model = resolve_gateway_media_model(
+                "audio", model or INDEXTTS2_NEWAPI_MODEL
+            )
         else:
             self.api_key = (
                 api_key if api_key is not None else (FAL_API_KEY or os.getenv("FAL_KEY", ""))

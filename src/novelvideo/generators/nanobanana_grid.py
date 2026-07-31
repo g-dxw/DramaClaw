@@ -3385,6 +3385,10 @@ async def _call_newapi_image_api(
     """Call newAPI's OpenAI-compatible Images API."""
     import httpx
 
+    from novelvideo.config import resolve_gateway_media_model
+
+    model = resolve_gateway_media_model("image", model)
+
     if not api_key:
         return None, "", "DramaClawAPI API key is missing"
 

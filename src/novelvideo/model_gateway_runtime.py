@@ -10,8 +10,8 @@ from novelvideo.model_gateway_settings import get_effective_newapi_config
 from novelvideo.shared.runtime_env import is_ce_effective
 
 
-def _runtime_version(api_key: str, base_url: str) -> str:
-    material = f"{base_url}\n{api_key}".encode("utf-8")
+def _runtime_version(api_key: str, base_url: str, routing: object = None) -> str:
+    material = f"{base_url}\n{api_key}\n{routing or ''}".encode("utf-8")
     return hashlib.sha256(material).hexdigest()[:16]
 
 
@@ -65,7 +65,12 @@ def refresh_model_gateway_runtime() -> dict[str, Any]:
     )
     api_key = str(gateway.api_key or "").strip()
     base_url = str(gateway.base_url or "").strip().rstrip("/")
-    version = _runtime_version(api_key, base_url)
+    routing: object = None
+    if gateway.mode == "niffler":
+        from novelvideo.model_gateway_settings import get_niffler_settings
+
+        routing = get_niffler_settings()
+    version = _runtime_version(api_key, base_url, routing)
 
     cleared = _clear_agent_singletons()
 

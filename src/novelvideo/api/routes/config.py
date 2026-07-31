@@ -9,6 +9,7 @@ from fastapi.responses import JSONResponse
 from ulid import ULID
 
 from novelvideo.shared import runtime_env
+import os
 
 router = APIRouter()
 
@@ -28,7 +29,7 @@ async def get_runtime_config():
             "ok": True,
             "data": {
                 "edition": edition,
-                "auth_required": edition == "ee",
+                "auth_required": edition == "ee" or os.environ.get("DRAMACLAW_AUTH_REQUIRED", "0").strip().lower() in {"1", "true", "yes", "on"},
                 "instance_id": _INSTANCE_ID,
             },
         }

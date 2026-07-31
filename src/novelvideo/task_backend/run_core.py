@@ -537,6 +537,11 @@ def run_project_task_core_sync(
         return {"cancelled": True}
 
     try:
+        try:
+            from novelvideo.ports.local.auth import activate_niffler_user
+            activate_niffler_user(str(getattr(ctx, "requester_user_id", "") or getattr(ctx, "owner_id", "") or ""))
+        except Exception:
+            pass
         with project_task_run_context(run_task_id), project_task_subprocess_context(
             project_id=str(envelope["project_id"]),
             task_type=task_type,

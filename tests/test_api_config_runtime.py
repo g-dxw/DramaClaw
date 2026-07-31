@@ -11,6 +11,7 @@ def test_runtime_config_includes_stable_instance_id(monkeypatch) -> None:
     monkeypatch.setattr(runtime_env, "load_project_dotenv", lambda override=False: None)
     monkeypatch.setenv("ST_EDITION", "ce")
     monkeypatch.delenv("ST_CONTROL_PLANE_DSN", raising=False)
+    monkeypatch.setenv("DRAMACLAW_AUTH_REQUIRED", "0")
 
     app = FastAPI()
     app.include_router(config.router, prefix="/api/v1")

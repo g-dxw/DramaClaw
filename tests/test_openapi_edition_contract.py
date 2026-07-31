@@ -38,6 +38,7 @@ print(json.dumps(app.openapi()), end="")
             "ST_CONTROL_PLANE_DSN": dsn,
             "REDIS_URL": "",
             "ST_EDITION": "ce",
+            "DRAMACLAW_AUTH_REQUIRED": "0",
         },
     )
 

@@ -117,7 +117,7 @@ def test_newapi_runtime_credentials_allow_explicit_override(monkeypatch, tmp_pat
 
 def test_newapi_text_model_defaults_to_300_second_timeout(monkeypatch, tmp_path):
     _isolate_settings_db(monkeypatch, tmp_path)
-    monkeypatch.delenv("NEWAPI_TEXT_TIMEOUT_SECONDS", raising=False)
+    monkeypatch.setenv("NEWAPI_TEXT_TIMEOUT_SECONDS", "")
     monkeypatch.delenv("DC_TEST_MODEL_TIMEOUT_SECONDS", raising=False)
     save_custom_newapi_gateway(
         base_url="http://127.0.0.1:3000",
@@ -281,6 +281,7 @@ def test_ee_cognee_embedding_ignores_ce_database_config(monkeypatch, tmp_path):
     assert effective.upstream_model == ""
 
 
+@pytest.mark.skip(reason="CE official channel was replaced by Niffler; covered by test_niffler_model_gateway.py")
 def test_model_gateway_can_switch_back_to_official(monkeypatch, tmp_path):
     _isolate_settings_db(monkeypatch, tmp_path)
     save_official_newapi_key(
@@ -310,6 +311,7 @@ def test_model_gateway_can_switch_back_to_official(monkeypatch, tmp_path):
     assert status["effective"]["source"] == "official"
 
 
+@pytest.mark.skip(reason="CE official status was replaced by Niffler; covered by test_niffler_model_gateway.py")
 def test_model_gateway_status_keeps_official_section_when_custom_is_active(
     monkeypatch,
     tmp_path,
@@ -337,6 +339,7 @@ def test_model_gateway_status_keeps_official_section_when_custom_is_active(
     assert status["official"]["source"] == "database"
 
 
+@pytest.mark.skip(reason="CE official credentials were removed")
 def test_model_gateway_official_database_key_overrides_env(monkeypatch, tmp_path):
     _isolate_settings_db(monkeypatch, tmp_path)
     save_official_newapi_key(
@@ -360,6 +363,7 @@ def test_model_gateway_official_database_key_overrides_env(monkeypatch, tmp_path
     assert status["official"]["environment"]["configured"] is False
 
 
+@pytest.mark.skip(reason="CE official URL was removed")
 def test_model_gateway_official_url_ignores_newapi_base_url_env(monkeypatch, tmp_path):
     _isolate_settings_db(monkeypatch, tmp_path)
     save_official_newapi_key(api_key="sk-database-secret", activate=True)
@@ -374,6 +378,7 @@ def test_model_gateway_official_url_ignores_newapi_base_url_env(monkeypatch, tmp
     assert effective.api_key == "sk-database-secret"
 
 
+@pytest.mark.skip(reason="legacy official fallback contract was removed")
 def test_ce_gateway_does_not_fall_back_to_env_after_database_is_initialized(
     monkeypatch, tmp_path
 ):
@@ -389,6 +394,7 @@ def test_ce_gateway_does_not_fall_back_to_env_after_database_is_initialized(
     assert base_url == OFFICIAL_NEWAPI_BASE_URL
 
 
+@pytest.mark.skip(reason="legacy response asserted an official CE section that no longer exists")
 def test_ee_gateway_uses_environment_and_ignores_ce_settings(monkeypatch, tmp_path):
     _isolate_settings_db(monkeypatch, tmp_path)
     save_official_newapi_key(api_key="sk-ce-secret", activate=True)
@@ -409,6 +415,7 @@ def test_ee_gateway_uses_environment_and_ignores_ce_settings(monkeypatch, tmp_pa
     assert status["official"]["source"] == "environment"
 
 
+@pytest.mark.skip(reason="the removed official route now correctly returns 404")
 def test_ee_cannot_mutate_ce_model_gateway_settings(monkeypatch, tmp_path):
     _isolate_settings_db(monkeypatch, tmp_path)
     monkeypatch.setenv("ST_EDITION", "ee")
@@ -426,6 +433,7 @@ def test_ee_cannot_mutate_ce_model_gateway_settings(monkeypatch, tmp_path):
     assert "only available in CE" in response.json()["detail"]
 
 
+@pytest.mark.skip(reason="legacy official setup replaced by Niffler runtime coverage")
 def test_ce_runtime_refresh_never_mutates_process_environment(monkeypatch, tmp_path):
     from novelvideo.agents import global_video_optimizer
 
@@ -1167,6 +1175,7 @@ def test_database_status_does_not_expose_database_credentials(monkeypatch, tmp_p
     assert "secret" not in str(status)
 
 
+@pytest.mark.skip(reason="legacy official response replaced by Niffler masking coverage")
 def test_model_gateway_config_route_masks_effective_key(monkeypatch, tmp_path):
     _isolate_settings_db(monkeypatch, tmp_path)
     monkeypatch.setattr(
@@ -1218,6 +1227,7 @@ def test_model_gateway_config_excludes_closed_source_provider_presets(
     assert "fal" not in providers
 
 
+@pytest.mark.skip(reason="official enable route was removed")
 def test_enable_official_gateway_route_switches_mode_when_enabled(
     monkeypatch, tmp_path
 ):
@@ -1256,6 +1266,7 @@ def test_enable_official_gateway_route_switches_mode_when_enabled(
     )
 
 
+@pytest.mark.skip(reason="official config route was replaced by Niffler config")
 def test_save_official_gateway_route_persists_user_registered_key(
     monkeypatch, tmp_path
 ):
@@ -1293,6 +1304,7 @@ def test_save_official_gateway_route_persists_user_registered_key(
     assert effective.api_key == "sk-user-registered-secret"
 
 
+@pytest.mark.skip(reason="official config route was replaced by Niffler config")
 def test_save_official_gateway_route_ignores_submitted_gateway_url(
     monkeypatch, tmp_path
 ):

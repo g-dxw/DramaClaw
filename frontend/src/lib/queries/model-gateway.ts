@@ -6,7 +6,7 @@ import { api } from "@/lib/api";
 import { queryKeys } from "@/lib/query-keys";
 import type { ErrorResponse, OkResponse } from "@/types/api";
 
-export type GatewayMode = "official" | "custom";
+export type GatewayMode = "niffler" | "custom";
 
 /** 通用的「端点预览」：服务端只回 key 预览，绝不回完整 key。 */
 export interface GatewayEndpointPreview {
@@ -15,11 +15,16 @@ export interface GatewayEndpointPreview {
   configured: boolean;
 }
 
-export interface OfficialGatewayConfig extends GatewayEndpointPreview {
-  /** "database" | "env" 等，标识官方配置来源。 */
-  source: string;
-  /** .env 里的官方默认（回退用）。 */
-  environment: GatewayEndpointPreview;
+export interface NifflerEmbeddingConfig {
+  model: string;
+  dimensions: number;
+  batchSize: number;
+}
+
+export interface NifflerGatewayConfig extends GatewayEndpointPreview {
+  defaults: Record<string, string>;
+  overrides: Record<string, string>;
+  embedding: NifflerEmbeddingConfig;
 }
 
 export interface CustomGatewayConfig extends GatewayEndpointPreview {
@@ -29,7 +34,7 @@ export interface CustomGatewayConfig extends GatewayEndpointPreview {
 }
 
 export interface EffectiveGatewayConfig {
-  /** "official" | "custom"。 */
+  /** "niffler" | "custom". */
   source: string;
   baseUrl: string;
   apiKeyPreview: string;
@@ -96,14 +101,38 @@ export interface MediaRelayConfig {
 export interface ModelGatewayConfig {
   mode: GatewayMode;
   effective: EffectiveGatewayConfig;
-  official: OfficialGatewayConfig;
+  niffler: NifflerGatewayConfig;
   custom: CustomGatewayConfig;
   provisioner?: ModelGatewayProvisionerConfig;
   mediaRelay?: MediaRelayConfig;
 }
 
-export interface SaveOfficialConfigInput {
-  newApiApiKey: string;
+export interface NifflerModelCatalogEntry {
+  id: string;
+  displayName: string;
+  capabilities: string[];
+  health: unknown;
+}
+
+export interface NifflerConnectionInput {
+  baseUrl: string;
+  apiKey?: string;
+}
+
+export interface NifflerApiKeyItem {
+  id: string;
+  name: string;
+  status: string;
+  createdAt?: string | null;
+  expiresAt?: string | null;
+  keyPreview: string;
+  selected: boolean;
+}
+
+export interface SaveNifflerConfigInput extends NifflerConnectionInput {
+  defaults: Record<string, string>;
+  overrides: Record<string, string>;
+  embedding: NifflerEmbeddingConfig;
 }
 
 export interface NewApiDatabaseConfigInput {
@@ -252,25 +281,49 @@ export function useModelGatewayConfig(enabled = true) {
   });
 }
 
-export function useSaveOfficialConfig() {
+export function useFetchNifflerModels() {
+  return useMutation({
+    mutationFn: (input: NifflerConnectionInput) =>
+      api
+        .post("api/v1/model-gateway/niffler/models", { json: input, timeout: 30_000 })
+        .json<OkResponse<{ baseUrl: string; models: NifflerModelCatalogEntry[] }> | ErrorResponse>(),
+  });
+}
+
+export function useNifflerApiKeys(enabled = true) {
+  return useQuery({
+    queryKey: [...queryKeys.modelGateway(), "niffler-api-keys"],
+    queryFn: () => api.get("api/v1/model-gateway/niffler/api-keys").json<OkResponse<{ keys: NifflerApiKeyItem[] }>>(),
+    enabled,
+  });
+}
+
+export function useSelectNifflerApiKey() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (input: SaveOfficialConfigInput) =>
-      api
-        .post("api/v1/model-gateway/official/config", { json: input })
-        .json<OkResponse<ModelGatewayConfig> | ErrorResponse>(),
+    mutationFn: (keyId: string) => api.post("api/v1/model-gateway/niffler/api-keys/select", { json: { keyId }, timeout: 30_000 }).json<OkResponse<{ selected: { id: string; keyPreview: string }; config: ModelGatewayConfig }>>(),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: queryKeys.modelGateway() });
+      qc.invalidateQueries({ queryKey: [...queryKeys.modelGateway(), "niffler-api-keys"] });
     },
   });
 }
 
-export function useEnableOfficial() {
+export function useProbeNifflerEmbedding() {
+  return useMutation({
+    mutationFn: (input: NifflerConnectionInput & { model: string }) =>
+      api
+        .post("api/v1/model-gateway/niffler/embedding/probe", { json: input, timeout: 60_000 })
+        .json<OkResponse<{ model: string; dimensions: number; legacyCompatible: boolean }> | ErrorResponse>(),
+  });
+}
+
+export function useSaveNifflerConfig() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: () =>
+    mutationFn: (input: SaveNifflerConfigInput) =>
       api
-        .post("api/v1/model-gateway/official/enable")
+        .post("api/v1/model-gateway/niffler/config", { json: input, timeout: 60_000 })
         .json<OkResponse<ModelGatewayConfig> | ErrorResponse>(),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: queryKeys.modelGateway() });

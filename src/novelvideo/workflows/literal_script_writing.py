@@ -655,7 +655,7 @@ class LiteralScriptWritingWorkflow:
                 raise RuntimeError(
                     f"第 {content_index}/{total} 行触发模型内容安全过滤，剧本生成已停止。"
                     "请检查该行及前后文是否包含血腥、暴力、胁迫、裸露等高风险表达，"
-                    "或在 RelayClaw 中切换更适合剧本创作的文本模型后重试。"
+                    "或在当前模型网关中切换更适合剧本创作的文本模型后重试。"
                 ) from exc
             output: LiteralBeatMetaOutput = result.output
 
@@ -1192,7 +1192,7 @@ class LiteralScriptWritingWorkflow:
             )
         messages.append(
             "[Literal][ERROR] 建议：弱化该行及前后文中的血腥、暴力、胁迫、裸露等表达，"
-            "或在 RelayClaw 中将该内部文本模型切换到更适合剧本创作的上游模型后重试。"
+            "或在当前模型网关中切换到更适合剧本创作的上游模型后重试。"
         )
         messages.append(
             "[Literal][ERROR] 说明：上游模型不会返回精确违规规则；以上行号和疑似表达"

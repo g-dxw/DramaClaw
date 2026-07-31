@@ -672,7 +672,14 @@ def _project_embedding_request_kwargs(kwargs: dict) -> dict:
 
     routed = dict(kwargs)
     routed["custom_llm_provider"] = "openai"
-    routed["model"] = _normalize_embedding_model("newapi", spec.internal_model)
+    request_model = spec.internal_model
+    if spec.gateway == "niffler":
+        from novelvideo.model_gateway_settings import get_niffler_settings
+
+        request_model = str(get_niffler_settings()["embedding"].get("model") or "").strip()
+        if not request_model:
+            raise RuntimeError("Niffler embedding model is not configured")
+    routed["model"] = _normalize_embedding_model("newapi", request_model)
     routed["api_key"] = api_key
     routed["api_base"] = base_url
     if spec.send_dimensions:
@@ -1059,9 +1066,11 @@ def _apply_embedding_env(llm_provider: str, api_key: str) -> tuple[str, str, str
 
 
 llm_provider = _resolve_llm_provider()
+from novelvideo.config import get_newapi_text_model_name
+
 llm_model = _normalize_llm_model(
     llm_provider,
-    os.getenv("COGNEE_LLM_MODEL", "").strip() or DEFAULT_COGNEE_LLM_MODEL,
+    get_newapi_text_model_name("COGNEE_LLM_MODEL", DEFAULT_COGNEE_LLM_MODEL),
 )
 _apply_embedding_runtime_defaults(llm_provider)
 
@@ -1131,7 +1140,7 @@ def init_cognee() -> None:
 
     api_key = _resolve_llm_api_key(
         llm_provider,
-        os.getenv("COGNEE_LLM_MODEL", "").strip() or DEFAULT_COGNEE_LLM_MODEL,
+        get_newapi_text_model_name("COGNEE_LLM_MODEL", DEFAULT_COGNEE_LLM_MODEL),
     )
     if not api_key:
         raise ValueError(
@@ -1141,7 +1150,7 @@ def init_cognee() -> None:
 
     llm_model = _normalize_llm_model(
         llm_provider,
-        os.getenv("COGNEE_LLM_MODEL", "").strip() or DEFAULT_COGNEE_LLM_MODEL,
+        get_newapi_text_model_name("COGNEE_LLM_MODEL", DEFAULT_COGNEE_LLM_MODEL),
     )
 
     _apply_llm_env(llm_provider, llm_model, api_key)

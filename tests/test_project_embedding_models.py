@@ -21,8 +21,10 @@ from novelvideo.embedding_models import (
 )
 from novelvideo.model_gateway_settings import (
     MODE_CUSTOM,
+    MODE_NIFFLER,
     MODE_OFFICIAL,
     save_custom_newapi_gateway,
+    save_niffler_gateway,
     save_newapi_embedding_model_config,
     save_official_newapi_key,
     set_model_gateway_mode,
@@ -39,11 +41,21 @@ def _isolate_ce(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     monkeypatch.delenv("ST_CONTROL_PLANE_DSN", raising=False)
 
 
-def test_new_and_legacy_official_projects_bind_v2_and_v1(monkeypatch, tmp_path):
-    _isolate_ce(monkeypatch, tmp_path)
-    set_model_gateway_mode(MODE_OFFICIAL)
+def _save_niffler(embedding_dimensions: int = 1024) -> None:
+    save_niffler_gateway(
+        base_url="http://niffler.test/v1",
+        api_key="sk-niffler",
+        defaults={"text": "chat-real"},
+        embedding_model="embedding-real",
+        embedding_dimensions=embedding_dimensions,
+    )
 
-    assert embedding_model_for_new_project() == COGNEE_EMBEDDING_MODEL_V2
+
+def test_niffler_new_projects_bind_real_model_and_legacy_projects_keep_v1(monkeypatch, tmp_path):
+    _isolate_ce(monkeypatch, tmp_path)
+    _save_niffler()
+
+    assert embedding_model_for_new_project() == "embedding-real"
     assert embedding_model_for_legacy_project() == COGNEE_EMBEDDING_MODEL_V1
 
 
@@ -82,7 +94,7 @@ def test_ce_custom_new_project_snapshots_configured_dimensions(monkeypatch, tmp_
 
 def test_project_model_keeps_its_gateway_after_active_mode_switch(monkeypatch, tmp_path):
     _isolate_ce(monkeypatch, tmp_path)
-    save_official_newapi_key(api_key="sk-official", activate=True)
+    _save_niffler()
     save_custom_newapi_gateway(
         base_url="http://new-api:3000",
         api_key="sk-custom",
@@ -96,13 +108,13 @@ def test_project_model_keeps_its_gateway_after_active_mode_switch(monkeypatch, t
         embedding_model_spec(COGNEE_EMBEDDING_MODEL_LEGACY)
     )
 
-    assert official == ("sk-official", "https://relayclaw.cdnfg.com/v1")
+    assert official == ("sk-niffler", "http://niffler.test/v1")
     assert custom == ("sk-custom", "http://new-api:3000/v1")
 
 
 def test_legacy_project_binding_is_backfilled_once(monkeypatch, tmp_path):
     _isolate_ce(monkeypatch, tmp_path)
-    set_model_gateway_mode(MODE_OFFICIAL)
+    _save_niffler()
     state_dir = tmp_path / "project-state"
     state_dir.mkdir()
     config_path = state_dir / "project_config.json"
@@ -149,6 +161,7 @@ def test_fixed_official_model_specs():
     v1 = embedding_model_spec(COGNEE_EMBEDDING_MODEL_V1)
     v2 = embedding_model_spec(COGNEE_EMBEDDING_MODEL_V2)
 
+    # Outside CE the deployment-level gateway remains the legacy official mode.
     assert (v1.gateway, v1.dimensions, v1.send_dimensions) == (
         MODE_OFFICIAL,
         1024,
@@ -161,12 +174,39 @@ def test_fixed_official_model_specs():
     )
 
 
+def test_niffler_legacy_model_specs_use_niffler_gateway(monkeypatch, tmp_path):
+    _isolate_ce(monkeypatch, tmp_path)
+    _save_niffler()
+
+    v1 = embedding_model_spec(COGNEE_EMBEDDING_MODEL_V1)
+    v2 = embedding_model_spec(COGNEE_EMBEDDING_MODEL_V2)
+
+    assert (v1.gateway, v1.dimensions, v1.send_dimensions) == (
+        MODE_NIFFLER,
+        1024,
+        True,
+    )
+    assert (v2.gateway, v2.dimensions, v2.send_dimensions) == (
+        MODE_NIFFLER,
+        1024,
+        True,
+    )
+
+
 def test_official_project_dimension_mismatch_fails_closed():
     with pytest.raises(RuntimeError, match="does not match"):
         embedding_model_spec(
             COGNEE_EMBEDDING_MODEL_V2,
             dimensions=3072,
         )
+
+
+def test_niffler_legacy_project_dimension_mismatch_fails_closed(monkeypatch, tmp_path):
+    _isolate_ce(monkeypatch, tmp_path)
+    _save_niffler(embedding_dimensions=3072)
+
+    with pytest.raises(RuntimeError, match="rebuild is required"):
+        embedding_model_spec(COGNEE_EMBEDDING_MODEL_V1)
 
 
 def test_ce_custom_spec_uses_project_dimensions_and_internal_send_policy(

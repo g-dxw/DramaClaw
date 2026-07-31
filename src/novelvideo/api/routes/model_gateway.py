@@ -4,28 +4,33 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+import httpx
+import logging
+
+from fastapi import APIRouter, HTTPException, Depends, Request
 from pydantic import BaseModel, Field
 
 from novelvideo import config as app_config
 from novelvideo.model_gateway_settings import (
-    MODE_OFFICIAL,
     build_media_relay_status,
     build_model_gateway_status,
     get_effective_media_relay_config,
     normalize_relay_base_url,
     normalize_api_key,
+    get_niffler_settings,
+    save_niffler_gateway,
     save_media_relay_config,
-    save_official_newapi_key,
     save_custom_newapi_gateway,
     save_newapi_database_config,
     save_newapi_embedding_model_config,
     save_newapi_media_model_mappings,
     save_newapi_provider_channels,
     get_newapi_provider_channel,
-    set_model_gateway_mode,
 )
 from novelvideo.model_gateway_runtime import refresh_model_gateway_runtime
+from novelvideo.api.auth import get_api_user, resolve_auth_cookie_from_request
+from novelvideo.ports import get_auth_port
+from novelvideo.ports.auth_contract import AuthError, AuthFailureReason
 from novelvideo.shared.runtime_env import is_ce_effective
 from novelvideo.newapi_provisioner import (
     build_channel_payload,
@@ -42,6 +47,7 @@ from novelvideo.newapi_provisioner import (
 )
 
 router = APIRouter(prefix="/model-gateway")
+logger = logging.getLogger("novelvideo.api.model_gateway")
 
 
 CUSTOM_MEDIA_MODEL_NAMES = {
@@ -68,8 +74,29 @@ def require_ce_gateway_management() -> None:
     require_provisioner_enabled()
 
 
-class OfficialGatewayBody(BaseModel):
-    new_api_api_key: str = Field(alias="newApiApiKey")
+class NifflerConnectionBody(BaseModel):
+    base_url: str = Field(default="", alias="baseUrl")
+    api_key: str | None = Field(default=None, alias="apiKey")
+
+
+class NifflerEmbeddingBody(BaseModel):
+    model: str = ""
+    dimensions: int = 0
+    batch_size: int = Field(default=10, alias="batchSize")
+
+
+class NifflerConfigBody(NifflerConnectionBody):
+    defaults: dict[str, str] = Field(default_factory=dict)
+    overrides: dict[str, str] = Field(default_factory=dict)
+    embedding: NifflerEmbeddingBody = Field(default_factory=NifflerEmbeddingBody)
+
+
+class NifflerEmbeddingProbeBody(NifflerConnectionBody):
+    model: str
+
+
+class NifflerApiKeySelectBody(BaseModel):
+    key_id: str = Field(alias="keyId")
 
 
 class MediaRelayConfigBody(BaseModel):
@@ -182,6 +209,99 @@ class SaveEmbeddingModelBody(BaseModel):
 
 def _permission_error(exc: PermissionError) -> HTTPException:
     return HTTPException(status_code=403, detail=str(exc))
+
+
+def require_ce_settings_management() -> None:
+    if not is_ce_effective():
+        raise PermissionError("model gateway management is only available in CE")
+
+
+def _niffler_credentials(body: NifflerConnectionBody) -> tuple[str, str]:
+    saved = get_niffler_settings()
+    base_url = normalize_relay_base_url(body.base_url or saved["baseUrl"])
+    api_key = normalize_api_key(body.api_key) or str(saved["apiKey"])
+    if not base_url:
+        raise ValueError("baseUrl is required")
+    if not api_key:
+        raise ValueError("apiKey is required")
+    return base_url, api_key
+
+
+async def _fetch_niffler_models(base_url: str, api_key: str) -> list[dict[str, Any]]:
+    headers = {"Authorization": f"Bearer {api_key}"}
+    async with httpx.AsyncClient(timeout=15.0, trust_env=False) as client:
+        response = await client.get(f"{base_url}/models", headers=headers)
+        response.raise_for_status()
+        payload = response.json()
+        raw_models = payload.get("data", []) if isinstance(payload, dict) else []
+        models: dict[str, dict[str, Any]] = {}
+        for item in raw_models if isinstance(raw_models, list) else []:
+            if not isinstance(item, dict):
+                continue
+            model_id = str(item.get("id") or item.get("name") or "").strip()
+            if model_id:
+                models[model_id] = {
+                    "id": model_id,
+                    "displayName": str(item.get("display_name") or item.get("name") or model_id),
+                    "capabilities": [],
+                    "health": None,
+                }
+
+        public_base = base_url[:-3] if base_url.endswith("/v1") else base_url
+        try:
+            catalog_response = await client.get(
+                f"{public_base}/api/public/model-groups/catalog"
+            )
+            catalog_response.raise_for_status()
+            groups = catalog_response.json().get("groups", [])
+            for group in groups if isinstance(groups, list) else []:
+                if not isinstance(group, dict):
+                    continue
+                for item in group.get("models", []) if isinstance(group.get("models"), list) else []:
+                    if not isinstance(item, dict):
+                        continue
+                    model_id = str(item.get("name") or item.get("id") or "").strip()
+                    if model_id not in models:
+                        continue
+                    capabilities = item.get("supported_capabilities")
+                    config = item.get("config") if isinstance(item.get("config"), dict) else {}
+                    normalized_capabilities = (
+                        [str(value) for value in capabilities]
+                        if isinstance(capabilities, list)
+                        else []
+                    )
+                    model_type = str(config.get("model_type") or "").strip()
+                    if model_type and model_type not in normalized_capabilities:
+                        normalized_capabilities.append(model_type)
+                    models[model_id].update(
+                        {
+                            "displayName": str(item.get("display_name") or model_id),
+                            "capabilities": normalized_capabilities,
+                            "health": item.get("health"),
+                        }
+                    )
+        except (httpx.HTTPError, ValueError, AttributeError):
+            pass
+    return sorted(models.values(), key=lambda item: item["id"].lower())
+
+
+async def _probe_niffler_embedding(base_url: str, api_key: str, model: str) -> int:
+    clean_model = str(model or "").strip()
+    if not clean_model:
+        raise ValueError("model is required")
+    async with httpx.AsyncClient(timeout=30.0, trust_env=False) as client:
+        response = await client.post(
+            f"{base_url}/embeddings",
+            headers={"Authorization": f"Bearer {api_key}"},
+            json={"model": clean_model, "input": ["DramaClaw embedding compatibility probe"]},
+        )
+        response.raise_for_status()
+        payload = response.json()
+    data = payload.get("data", []) if isinstance(payload, dict) else []
+    vector = data[0].get("embedding", []) if data and isinstance(data[0], dict) else []
+    if not isinstance(vector, list) or not vector:
+        raise ValueError("embedding response did not contain a vector")
+    return len(vector)
 
 
 def _get_provisioner_config_from_request(
@@ -349,50 +469,132 @@ async def get_model_gateway_config() -> dict[str, Any]:
     }
 
 
-@router.post("/official/enable")
-async def enable_official_gateway() -> dict[str, Any]:
+@router.post("/niffler/models")
+async def list_niffler_models(body: NifflerConnectionBody) -> dict[str, Any]:
     try:
-        require_ce_gateway_management()
+        require_ce_settings_management()
+        base_url, api_key = _niffler_credentials(body)
+        models = await _fetch_niffler_models(base_url, api_key)
     except PermissionError as exc:
         raise _permission_error(exc) from exc
-    status = build_model_gateway_status(
-        official_base_url=app_config.OFFICIAL_NEWAPI_BASE_URL,
-        official_api_key=app_config.NEWAPI_API_KEY,
-    )
-    if not status["official"]["configured"]:
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except httpx.HTTPStatusError as exc:
         raise HTTPException(
-            status_code=400,
-            detail="official NewAPI gateway is not configured",
-        )
-    set_model_gateway_mode(MODE_OFFICIAL)
-    runtime = refresh_model_gateway_runtime()
+            status_code=502,
+            detail=f"Niffler model discovery failed: HTTP {exc.response.status_code}",
+        ) from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"Niffler connection failed: {exc}") from exc
+    return {"ok": True, "data": {"baseUrl": base_url, "models": models}}
+
+
+@router.get("/niffler/api-keys")
+async def list_niffler_api_keys(request: Request, user: dict = Depends(get_api_user)) -> dict[str, Any]:
+    cookie = resolve_auth_cookie_from_request(request)
+    if not cookie or not user.get("niffler_user_id"):
+        raise HTTPException(status_code=401, detail="Niffler session required")
+    try:
+        keys = await get_auth_port().list_niffler_api_keys(cookie, str(user["niffler_user_id"]))
+        keys = [key for key in keys if str(key.get("status") or "").strip().lower() == "active"]
+    except AuthError as exc:
+        status = 424 if exc.reason in {AuthFailureReason.REVOKED, AuthFailureReason.EXPIRED} else 401
+        raise HTTPException(status_code=status, detail=exc.detail or "Niffler session is invalid") from exc
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(status_code=502, detail=f"Niffler API key query failed: HTTP {exc.response.status_code}") from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail="Niffler API key service unavailable") from exc
+    except Exception as exc:
+        logger.exception("Niffler API key query failed unexpectedly")
+        raise HTTPException(status_code=502, detail=f"Niffler API key query failed ({type(exc).__name__})") from exc
+    return {"ok": True, "data": {"keys": keys}}
+
+
+@router.post("/niffler/api-keys/select")
+async def select_niffler_api_key(body: NifflerApiKeySelectBody, request: Request, user: dict = Depends(get_api_user)) -> dict[str, Any]:
+    cookie = resolve_auth_cookie_from_request(request)
+    key_id = body.key_id.strip()
+    if not cookie or not user.get("niffler_user_id"):
+        raise HTTPException(status_code=401, detail="Niffler session required")
+    if not key_id:
+        raise HTTPException(status_code=400, detail="keyId is required")
+    try:
+        selected = await get_auth_port().select_niffler_api_key(cookie, str(user["niffler_user_id"]), key_id)
+        runtime = refresh_model_gateway_runtime()
+    except AuthError as exc:
+        status = 424 if exc.reason in {AuthFailureReason.REVOKED, AuthFailureReason.EXPIRED} else 401
+        raise HTTPException(status_code=status, detail=exc.detail or "Niffler session is invalid") from exc
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(status_code=502, detail=f"Niffler API key selection failed: HTTP {exc.response.status_code}") from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail="Niffler API key service unavailable") from exc
+    except Exception as exc:
+        logger.exception("Niffler API key selection failed unexpectedly")
+        raise HTTPException(status_code=502, detail="Niffler API key selection failed") from exc
+    return {"ok": True, "data": {"selected": selected, "config": build_model_gateway_status()}, "runtime": runtime}
+
+
+@router.post("/niffler/embedding/probe")
+async def probe_niffler_embedding(body: NifflerEmbeddingProbeBody) -> dict[str, Any]:
+    try:
+        require_ce_settings_management()
+        base_url, api_key = _niffler_credentials(body)
+        dimensions = await _probe_niffler_embedding(base_url, api_key, body.model)
+    except PermissionError as exc:
+        raise _permission_error(exc) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Niffler embedding probe failed: HTTP {exc.response.status_code}",
+        ) from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"Niffler connection failed: {exc}") from exc
     return {
         "ok": True,
-        "data": build_model_gateway_status(
-            official_base_url=app_config.OFFICIAL_NEWAPI_BASE_URL,
-            official_api_key=app_config.NEWAPI_API_KEY,
-        ),
-        "runtime": runtime,
+        "data": {
+            "model": body.model.strip(),
+            "dimensions": dimensions,
+            "legacyCompatible": dimensions == 1024,
+        },
     }
 
 
-@router.post("/official/config")
-async def save_official_gateway_config(body: OfficialGatewayBody) -> dict[str, Any]:
+@router.post("/niffler/config")
+async def save_niffler_config(body: NifflerConfigBody) -> dict[str, Any]:
     try:
-        require_ce_gateway_management()
+        require_ce_settings_management()
+        base_url, api_key = _niffler_credentials(body)
+        embedding_model = body.embedding.model.strip()
+        dimensions = body.embedding.dimensions
+        if embedding_model and dimensions <= 0:
+            dimensions = await _probe_niffler_embedding(base_url, api_key, embedding_model)
+        save_niffler_gateway(
+            base_url=base_url,
+            api_key=api_key,
+            defaults=body.defaults,
+            overrides=body.overrides,
+            embedding_model=embedding_model,
+            embedding_dimensions=dimensions,
+            embedding_batch_size=body.embedding.batch_size,
+            activate=True,
+        )
+        runtime = refresh_model_gateway_runtime()
     except PermissionError as exc:
         raise _permission_error(exc) from exc
-    api_key = normalize_api_key(body.new_api_api_key)
-    if not api_key:
-        raise HTTPException(status_code=400, detail="newApiApiKey is required")
-    save_official_newapi_key(api_key=api_key, activate=True)
-    runtime = refresh_model_gateway_runtime()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Niffler embedding probe failed: HTTP {exc.response.status_code}",
+        ) from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"Niffler connection failed: {exc}") from exc
     return {
         "ok": True,
-        "data": build_model_gateway_status(
-            official_base_url=app_config.OFFICIAL_NEWAPI_BASE_URL,
-            official_api_key=app_config.NEWAPI_API_KEY,
-        ),
+        "data": build_model_gateway_status(),
         "runtime": runtime,
     }
 

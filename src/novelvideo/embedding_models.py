@@ -9,10 +9,12 @@ from typing import Iterator
 
 from novelvideo.model_gateway_settings import (
     MODE_CUSTOM,
+    MODE_NIFFLER,
     MODE_OFFICIAL,
     get_ce_newapi_config_for_mode,
     get_effective_newapi_config,
     get_newapi_embedding_model_config,
+    get_niffler_settings,
 )
 from novelvideo.official_defaults import OFFICIAL_NEWAPI_BASE_URL
 from novelvideo.shared.runtime_env import is_ce_effective
@@ -47,6 +49,10 @@ def active_gateway_uses_custom_embedding() -> bool:
     return get_effective_newapi_config().mode == MODE_CUSTOM
 
 
+def active_gateway_uses_niffler_embedding() -> bool:
+    return is_ce_effective() and get_effective_newapi_config().mode == MODE_NIFFLER
+
+
 def embedding_model_for_new_project() -> str:
     """Choose the permanent model binding for a project created now."""
 
@@ -63,6 +69,25 @@ def embedding_model_binding_for_new_project() -> EmbeddingModelSpec:
             COGNEE_EMBEDDING_MODEL_LEGACY,
             dimensions=dimensions,
         )
+    if active_gateway_uses_niffler_embedding():
+        embedding = get_niffler_settings()["embedding"]
+        model = str(embedding.get("model") or "").strip()
+        dimensions = int(embedding.get("dimensions") or 0)
+        if model and dimensions > 0:
+            return EmbeddingModelSpec(
+                internal_model=model,
+                dimensions=dimensions,
+                send_dimensions=True,
+                gateway=MODE_NIFFLER,
+            )
+        # Keep project creation available before the settings page has
+        # completed Niffler setup; embedding execution fails closed later.
+        return EmbeddingModelSpec(
+            internal_model=COGNEE_EMBEDDING_MODEL_V2,
+            dimensions=COGNEE_EMBEDDING_DIMENSIONS,
+            send_dimensions=True,
+            gateway=MODE_NIFFLER,
+        )
     return embedding_model_spec(COGNEE_EMBEDDING_MODEL_V2)
 
 
@@ -71,6 +96,13 @@ def embedding_model_for_legacy_project() -> str:
 
     if active_gateway_uses_custom_embedding():
         return COGNEE_EMBEDDING_MODEL_LEGACY
+    if active_gateway_uses_niffler_embedding():
+        selected = get_niffler_settings()["embedding"]
+        if int(selected.get("dimensions") or 0) != COGNEE_EMBEDDING_DIMENSIONS:
+            raise RuntimeError(
+                "Niffler embedding dimensions are incompatible with the existing project; rebuild is required"
+            )
+        return COGNEE_EMBEDDING_MODEL_V1
     return COGNEE_EMBEDDING_MODEL_V1
 
 
@@ -94,11 +126,18 @@ def embedding_model_spec(
                 f"expected {COGNEE_EMBEDDING_DIMENSIONS}, "
                 f"configured {project_dimensions}"
             )
+        gateway = MODE_NIFFLER if active_gateway_uses_niffler_embedding() else MODE_OFFICIAL
+        if gateway == MODE_NIFFLER:
+            selected = get_niffler_settings()["embedding"]
+            if int(selected.get("dimensions") or 0) != COGNEE_EMBEDDING_DIMENSIONS:
+                raise RuntimeError(
+                    "Niffler embedding dimensions are incompatible with the existing project; rebuild is required"
+                )
         return EmbeddingModelSpec(
             internal_model=clean_model,
             dimensions=COGNEE_EMBEDDING_DIMENSIONS,
             send_dimensions=True,
-            gateway=MODE_OFFICIAL,
+            gateway=gateway,
         )
     if clean_model == COGNEE_EMBEDDING_MODEL_V2:
         if project_dimensions not in {None, COGNEE_EMBEDDING_DIMENSIONS}:
@@ -107,11 +146,19 @@ def embedding_model_spec(
                 f"expected {COGNEE_EMBEDDING_DIMENSIONS}, "
                 f"configured {project_dimensions}"
             )
+        gateway = MODE_NIFFLER if active_gateway_uses_niffler_embedding() else MODE_OFFICIAL
+        if gateway == MODE_NIFFLER:
+            selected = get_niffler_settings()["embedding"]
+            selected_dimensions = int(selected.get("dimensions") or 0)
+            if selected_dimensions not in {0, COGNEE_EMBEDDING_DIMENSIONS}:
+                raise RuntimeError(
+                    "Niffler embedding dimensions are incompatible with the existing project; rebuild is required"
+                )
         return EmbeddingModelSpec(
             internal_model=clean_model,
             dimensions=COGNEE_EMBEDDING_DIMENSIONS,
             send_dimensions=True,
-            gateway=MODE_OFFICIAL,
+            gateway=gateway,
         )
     if clean_model == COGNEE_EMBEDDING_MODEL_LEGACY:
         if not is_ce_effective():
@@ -129,6 +176,24 @@ def embedding_model_spec(
             send_dimensions=True,
             gateway=MODE_CUSTOM,
         )
+    if active_gateway_uses_niffler_embedding():
+        selected = get_niffler_settings()["embedding"]
+        selected_model = str(selected.get("model") or "").strip()
+        selected_dimensions = int(selected.get("dimensions") or 0)
+        if clean_model != selected_model:
+            raise RuntimeError(
+                f"Project embedding model {clean_model} does not match active Niffler model {selected_model}"
+            )
+        if project_dimensions not in {None, selected_dimensions}:
+            raise RuntimeError(
+                f"Embedding dimension does not match {selected_model}: expected {selected_dimensions}, configured {project_dimensions}"
+            )
+        return EmbeddingModelSpec(
+            internal_model=clean_model,
+            dimensions=selected_dimensions,
+            send_dimensions=True,
+            gateway=MODE_NIFFLER,
+        )
     raise RuntimeError(f"Unsupported embedding model: {clean_model or '<empty>'}")
 
 
@@ -138,7 +203,7 @@ def embedding_gateway_credentials(spec: EmbeddingModelSpec) -> tuple[str, str]:
     if is_ce_effective():
         gateway = get_ce_newapi_config_for_mode(spec.gateway)
         return gateway.api_key, gateway.base_url
-    if spec.gateway != MODE_OFFICIAL:
+    if spec.gateway not in {MODE_OFFICIAL, MODE_NIFFLER}:
         raise RuntimeError("Custom embedding gateway is only available in CE")
     gateway = get_effective_newapi_config(official_base_url=OFFICIAL_NEWAPI_BASE_URL)
     return gateway.api_key, gateway.base_url

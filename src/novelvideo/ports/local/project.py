@@ -145,7 +145,7 @@ class SQLiteProjectRegistry:
         owner_user_id: str,
         name: str,
     ) -> ProjectRecord | None:
-        if owner_user_id != "local" or not name:
+        if not owner_user_id or not name:
             return None
         db = await self._connect()
         try:
@@ -153,10 +153,10 @@ class SQLiteProjectRegistry:
                 db,
                 """
                 SELECT * FROM projects
-                WHERE owner_type = 'user' AND owner_id = 'local' AND name = ?
+                WHERE owner_type = 'user' AND owner_id = ? AND name = ?
                   AND purged_at IS NULL
                 """,
-                (name,),
+                (owner_user_id, name),
             )
         finally:
             await db.close()
@@ -189,10 +189,11 @@ class SQLiteProjectRegistry:
                         id, owner_type, owner_id, owner_username, name, home_node_id,
                         output_dir, state_dir, runtime_dir, status, created_at, updated_at
                     )
-                    VALUES (?, 'user', 'local', ?, ?, 'local', ?, ?, ?, 'active', ?, ?)
+                    VALUES (?, 'user', ?, ?, ?, 'local', ?, ?, ?, 'active', ?, ?)
                     """,
                     (
                         project_id,
+                        owner_user_id,
                         owner_username,
                         name,
                         output_dir or default_output,
@@ -222,17 +223,22 @@ class SQLiteProjectRegistry:
         self,
         principals: list[tuple[str, str]],
     ) -> list[ProjectRecord]:
-        if ("user", "local") not in principals:
+        if not principals:
+            return []
+        user_ids = [principal_id for principal_type, principal_id in principals if principal_type == "user" and principal_id]
+        if not user_ids:
             return []
         db = await self._connect()
         try:
+            placeholders = ",".join("?" for _ in user_ids)
             rows = await _fetchall(
                 db,
-                """
+                f"""
                 SELECT * FROM projects
-                WHERE owner_type = 'user' AND owner_id = 'local'
+                WHERE owner_type = 'user' AND owner_id IN ({placeholders})
                 ORDER BY updated_at DESC
-                """
+                """,
+                tuple(user_ids),
             )
         finally:
             await db.close()
@@ -295,7 +301,7 @@ class SQLiteProjectRegistry:
         return _local_username() if user_id == "local" else None
 
     async def resolve_user_id_by_username(self, username: str) -> str | None:
-        return "local" if username else None
+        return "local" if username == _local_username() else None
 
 
 FileProjectRegistry = SQLiteProjectRegistry
@@ -303,14 +309,16 @@ FileProjectRegistry = SQLiteProjectRegistry
 
 class AllowAllProjectAccess:
     async def resolve_requester_principals(self, user_id: str) -> list[Principal]:
-        return [Principal("user", "local")] if user_id else []
+        return [Principal("user", user_id)] if user_id else []
 
     async def effective_project_role(
         self,
         project: ProjectRecord,
         principals: list[Principal],
     ) -> str | None:
-        return "owner"
+        if any(principal.type == project.owner_type and principal.id == project.owner_id for principal in principals):
+            return "owner"
+        return None
 
     async def count_project_task_eligible_users(
         self,

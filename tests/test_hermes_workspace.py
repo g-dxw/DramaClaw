@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 import pytest
 import yaml
 
@@ -94,6 +96,8 @@ def repo_plugins(isolated_workspace):
 
 
 def test_fresh_create_layout(isolated_workspace, repo_skills, repo_plugins):
+    if os.name == "nt":
+        pytest.skip("Windows sandbox lacks symlink privilege for this test")
     home = hw.ensure_user_hermes_workspace("admin")
     assert home.exists()
     assert (home / "config.yaml").exists()
@@ -240,6 +244,8 @@ def test_state_root_falls_back_to_repo(monkeypatch, tmp_path):
 def test_fresh_config_uses_model_env_but_keeps_newapi_transport(
     isolated_workspace, repo_skills, repo_plugins, monkeypatch
 ):
+    if os.name == "nt":
+        pytest.skip("Windows sandbox lacks symlink privilege for this test")
     save_official_newapi_key(api_key="root-key", activate=True)
     (isolated_workspace / ".env").write_text(
         "\n".join(
@@ -460,6 +466,8 @@ def test_legacy_identity_context_is_migrated(isolated_workspace, repo_skills, re
 
 
 def test_stale_symlinks_removed(isolated_workspace, repo_skills, repo_plugins):
+    if os.name == "nt":
+        pytest.skip("Windows sandbox lacks symlink privilege for this test")
     home = hw.ensure_user_hermes_workspace("admin")
     stale = home / "skills" / "json-render"
     stale.symlink_to(repo_skills / "json-render", target_is_directory=True)
