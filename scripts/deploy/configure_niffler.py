@@ -4,15 +4,22 @@ import sys
 from novelvideo.model_gateway_settings import save_niffler_gateway
 
 
-def main() -> int:
+def _load_config() -> dict:
+    if len(sys.argv) > 1:
+        with open(sys.argv[1], "r", encoding="utf-8") as fh:
+            return json.load(fh)
     raw = sys.stdin.read().strip()
     if not raw:
-        print("NIFFLER_CONFIG_JSON (stdin) is required", file=sys.stderr)
-        return 1
+        print("NIFFLER config (file arg or stdin) is required", file=sys.stderr)
+        raise SystemExit(1)
+    return json.loads(raw)
+
+
+def main() -> int:
     try:
-        cfg = json.loads(raw)
+        cfg = _load_config()
     except json.JSONDecodeError as exc:
-        print(f"Invalid JSON on stdin: {exc}", file=sys.stderr)
+        print(f"Invalid niffler config JSON: {exc}", file=sys.stderr)
         return 1
 
     base_url = str(cfg.get("base_url", "")).strip()

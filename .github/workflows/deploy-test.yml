@@ -4,7 +4,7 @@ name: deploy-test
 # 触发：任何 PR 合并进 `test` 分支即部署到 test01 的 niffler-test-deploy 用户
 #       （ssh niffler-test-deploy@123.253.224.101，Docker 组，无需 sudo）。
 # 流程：checkout(test) -> 用 SSH key 传仓库到服务器 -> docker compose up -d --build
-#      -> 用仓库 Secrets 把 niffler 网关写入 settings.db(持久卷)。
+#      -> 用仓库 Secret 把 niffler 网关写入 settings.db(持久卷)。
 # niffler 凭据不进 .env，而是经 settings.db 注入，避免明文落盘到镜像/compose。
 
 on:
@@ -55,16 +55,15 @@ jobs:
                 "${TEST01_USERNAME}@${TEST01_HOST}" \
                 "mkdir -p ${DEPLOY_DIR} && tar xzf - -C ${DEPLOY_DIR}"
 
+      - name: Stage niffler config on test01
+        run: |
+          NIFFLER_B64=$(printf '%s' "$NIFFLER_CONFIG_JSON" | base64 -w0)
+          echo "$NIFFLER_B64" | ssh -i "$HOME/test01_key" -o StrictHostKeyChecking=no -p "${TEST01_PORT}" \
+            "${TEST01_USERNAME}@${TEST01_HOST}" \
+            "base64 -d > ${DEPLOY_DIR}/.niffler.json"
+
       - name: Deploy and configure niffler on test01
         run: |
           ssh -i "$HOME/test01_key" -o StrictHostKeyChecking=no -p "${TEST01_PORT}" \
-            "${TEST01_USERNAME}@${TEST01_HOST}" bash -s <<REMOTE
-            set -euo pipefail
-            cd "${DEPLOY_DIR}"
-            cp -n .env.example .env || true
-            docker compose up -d --build
-            echo "\$NIFFLER_CONFIG_JSON" | docker compose run --rm -i \
-              -v "${DEPLOY_DIR}/scripts:/opt/scripts:ro" -w /opt/scripts \
-              api python /opt/scripts/deploy/configure_niffler.py
-            docker compose ps
-REMOTE
+            "${TEST01_USERNAME}@${TEST01_HOST}" \
+            "set -euo pipefail; cd ${DEPLOY_DIR}; cp -n .env.example .env || true; docker compose up -d --build; docker compose run --rm -i -v ${DEPLOY_DIR}/scripts:/opt/scripts:ro -v ${DEPLOY_DIR}/.niffler.json:/opt/niffler.json:ro -w /opt/scripts api python /opt/scripts/deploy/configure_niffler.py /opt/niffler.json; docker compose ps"
