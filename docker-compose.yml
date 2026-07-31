@@ -34,6 +34,8 @@ services:
       # 不在此处硬写 NEWAPI_BASE_URL —— 留给 .env / 网页设置驱动,避免覆盖用户配置。
       # provisioner 开放,网页设置页才能保存官方 key(官方模式不需 newapi 数据库)。
       NEWAPI_PROVISIONER_ENABLED: "true"
+      DRAMACLAW_AUTH_REQUIRED: "true"
+      NIFFLER_AUTH_BASE_URL: "https://niffler-test.123.253.224.101.sslip.io"
     # 宿主发布端口可配，便于一机多套（每套换 ST_API_PORT + 换 -p 项目名）。
     # 冒号右侧 8780 是容器内端口，固定不变（web 经内部网络访问它）。
     ports:
