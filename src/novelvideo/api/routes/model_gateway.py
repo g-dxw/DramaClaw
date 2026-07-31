@@ -216,10 +216,10 @@ def require_ce_settings_management() -> None:
         raise PermissionError("model gateway management is only available in CE")
 
 
-def _niffler_credentials(body: NifflerConnectionBody) -> tuple[str, str]:
+def _niffler_credentials(body: NifflerConnectionBody, session_api_key: str = "") -> tuple[str, str]:
     saved = get_niffler_settings()
     base_url = normalize_relay_base_url(body.base_url or saved["baseUrl"])
-    api_key = normalize_api_key(body.api_key) or str(saved["apiKey"])
+    api_key = normalize_api_key(body.api_key) or normalize_api_key(session_api_key) or str(saved["apiKey"])
     if not base_url:
         raise ValueError("baseUrl is required")
     if not api_key:
@@ -470,10 +470,10 @@ async def get_model_gateway_config() -> dict[str, Any]:
 
 
 @router.post("/niffler/models")
-async def list_niffler_models(body: NifflerConnectionBody) -> dict[str, Any]:
+async def list_niffler_models(body: NifflerConnectionBody, user: dict = Depends(get_api_user)) -> dict[str, Any]:
     try:
         require_ce_settings_management()
-        base_url, api_key = _niffler_credentials(body)
+        base_url, api_key = _niffler_credentials(body, session_api_key=str(user.get("niffler_api_key") or ""))
         models = await _fetch_niffler_models(base_url, api_key)
     except PermissionError as exc:
         raise _permission_error(exc) from exc
@@ -535,10 +535,10 @@ async def select_niffler_api_key(body: NifflerApiKeySelectBody, request: Request
 
 
 @router.post("/niffler/embedding/probe")
-async def probe_niffler_embedding(body: NifflerEmbeddingProbeBody) -> dict[str, Any]:
+async def probe_niffler_embedding(body: NifflerEmbeddingProbeBody, user: dict = Depends(get_api_user)) -> dict[str, Any]:
     try:
         require_ce_settings_management()
-        base_url, api_key = _niffler_credentials(body)
+        base_url, api_key = _niffler_credentials(body, session_api_key=str(user.get("niffler_api_key") or ""))
         dimensions = await _probe_niffler_embedding(base_url, api_key, body.model)
     except PermissionError as exc:
         raise _permission_error(exc) from exc
@@ -562,10 +562,10 @@ async def probe_niffler_embedding(body: NifflerEmbeddingProbeBody) -> dict[str, 
 
 
 @router.post("/niffler/config")
-async def save_niffler_config(body: NifflerConfigBody) -> dict[str, Any]:
+async def save_niffler_config(body: NifflerConfigBody, user: dict = Depends(get_api_user)) -> dict[str, Any]:
     try:
         require_ce_settings_management()
-        base_url, api_key = _niffler_credentials(body)
+        base_url, api_key = _niffler_credentials(body, session_api_key=str(user.get("niffler_api_key") or ""))
         embedding_model = body.embedding.model.strip()
         dimensions = body.embedding.dimensions
         if embedding_model and dimensions <= 0:
