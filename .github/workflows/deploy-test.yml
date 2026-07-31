@@ -49,7 +49,7 @@ jobs:
         run: |
           tar czf - \
             --exclude='.git' --exclude='node_modules' \
-            --exclude='.env' --exclude='.env.*' --exclude='*.log' \
+            --exclude='.env' --exclude='.env1' \
             . \
             | ssh -i "$HOME/test01_key" -o StrictHostKeyChecking=no -p "${TEST01_PORT}" \
                 "${TEST01_USERNAME}@${TEST01_HOST}" \
