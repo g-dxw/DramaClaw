@@ -66,4 +66,4 @@ jobs:
         run: |
           ssh -i "$HOME/test01_key" -o StrictHostKeyChecking=no -p "${TEST01_PORT}" \
             "${TEST01_USERNAME}@${TEST01_HOST}" \
-            "set -euo pipefail; cd ${DEPLOY_DIR}; cp -n .env.example .env || true; docker compose up -d --build; docker compose run --rm -i -v ${DEPLOY_DIR}/scripts:/opt/scripts:ro -v ${DEPLOY_DIR}/.niffler.json:/opt/niffler.json:ro -w /opt/scripts api python /opt/scripts/deploy/configure_niffler.py /opt/niffler.json; docker compose ps"
+            "set -euo pipefail; export DOCKER_CONFIG=${DEPLOY_DIR}/.docker; cd ${DEPLOY_DIR}; cp -n .env.example .env || true; docker compose up -d --build; docker compose run --rm -i -v ${DEPLOY_DIR}/scripts:/opt/scripts:ro -v ${DEPLOY_DIR}/.niffler.json:/opt/niffler.json:ro -w /opt/scripts api python /opt/scripts/deploy/configure_niffler.py /opt/niffler.json; docker compose ps"
