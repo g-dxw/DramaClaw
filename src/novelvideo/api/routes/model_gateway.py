@@ -31,6 +31,7 @@ from novelvideo.model_gateway_runtime import refresh_model_gateway_runtime
 from novelvideo.api.auth import get_api_user, resolve_auth_cookie_from_request
 from novelvideo.ports import get_auth_port
 from novelvideo.ports.auth_contract import AuthError, AuthFailureReason
+from novelvideo.ports.local.auth import current_niffler_api_key
 from novelvideo.shared.runtime_env import is_ce_effective
 from novelvideo.newapi_provisioner import (
     build_channel_payload,
@@ -219,7 +220,12 @@ def require_ce_settings_management() -> None:
 def _niffler_credentials(body: NifflerConnectionBody, session_api_key: str = "") -> tuple[str, str]:
     saved = get_niffler_settings()
     base_url = normalize_relay_base_url(body.base_url or saved["baseUrl"])
-    api_key = normalize_api_key(body.api_key) or normalize_api_key(session_api_key) or str(saved["apiKey"])
+    api_key = (
+        normalize_api_key(body.api_key)
+        or normalize_api_key(session_api_key)
+        or normalize_api_key(current_niffler_api_key())
+        or str(saved["apiKey"])
+    )
     if not base_url:
         raise ValueError("baseUrl is required")
     if not api_key:
