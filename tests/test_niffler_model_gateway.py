@@ -211,6 +211,29 @@ def test_blank_key_reuses_saved_key_and_embedding_probe_persists_dimension(monke
     assert "sk-niffler-secret" not in response.text
 
 
+@respx.mock
+def test_niffler_models_prefer_current_session_key_over_saved_key(monkeypatch, tmp_path) -> None:
+    _isolate_ce(monkeypatch, tmp_path)
+    _save_niffler(api_key="sk-stale-configured-key")
+    monkeypatch.setattr(model_gateway, "current_niffler_api_key", lambda: "sk-session-active-key")
+    models_route = respx.get("http://niffler.test/v1/models").mock(
+        return_value=Response(200, json={"data": [{"id": "session-model"}]})
+    )
+    respx.get("http://niffler.test/api/public/model-groups/catalog").mock(
+        return_value=Response(200, json={"groups": []})
+    )
+
+    client = _client()
+    client.app.dependency_overrides[model_gateway.get_api_user] = lambda: {}
+    response = client.post(
+        "/model-gateway/niffler/models",
+        json={"baseUrl": "http://niffler.test", "apiKey": ""},
+    )
+
+    assert response.status_code == 200
+    assert models_route.calls[0].request.headers["authorization"] == "Bearer sk-session-active-key"
+
+
 def test_niffler_embedding_preserves_legacy_1024_binding(monkeypatch, tmp_path) -> None:
     _isolate_ce(monkeypatch, tmp_path)
     _save_niffler()
