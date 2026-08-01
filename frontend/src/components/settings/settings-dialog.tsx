@@ -196,7 +196,6 @@ export function SettingsDialog({ open, onOpenChange }: SettingsDialogProps) {
 const GATEWAY_MODES: GatewayMode[] = ["niffler", "custom"];
 
 const DEFAULT_CUSTOM_NEWAPI_URL = "http://127.0.0.1:3000";
-const DEFAULT_NIFFLER_URL = "http://127.0.0.1:8084/v1";
 const NIFFLER_MODEL_CATALOG_STORAGE_KEY = "dramaclawniffler-model-catalog-v1";
 
 function nifflerFeatureSlot(feature: FeatureModelDef): string {
@@ -515,7 +514,7 @@ function NifflerGatewayPanel({
   const selectApiKey = useSelectNifflerApiKey();
   const probeEmbedding = useProbeNifflerEmbedding();
   const saveNiffler = useSaveNifflerConfig();
-  const [baseUrl, setBaseUrl] = useState(DEFAULT_NIFFLER_URL);
+  const [baseUrl, setBaseUrl] = useState("");
   const [models, setModels] = useState<NifflerModelCatalogEntry[]>(() => {
     try {
       const saved = window.localStorage.getItem(NIFFLER_MODEL_CATALOG_STORAGE_KEY);
@@ -551,7 +550,7 @@ function NifflerGatewayPanel({
 
   useEffect(() => {
     if (!niffler) return;
-    setBaseUrl(niffler.baseUrl || DEFAULT_NIFFLER_URL);
+    setBaseUrl(niffler.baseUrl || "");
     setDefaults(niffler.defaults ?? {});
     setOverrides(niffler.overrides ?? {});
     setEmbeddingModel(niffler.embedding?.model ?? "");
@@ -565,18 +564,18 @@ function NifflerGatewayPanel({
   }, [models]);
 
   useEffect(() => {
-    if (niffler?.configured && !modelsLoaded && !fetchModels.isPending) {
-      void handleRefresh();
+    if (niffler?.configured && niffler.baseUrl && !modelsLoaded && !fetchModels.isPending) {
+      void handleRefresh(niffler.baseUrl);
     }
-  }, [niffler?.configured]);
+  }, [niffler?.configured, niffler?.baseUrl, modelsLoaded]);
 
   const connection = () => ({
     baseUrl: baseUrl.trim(),
   });
 
-  const handleRefresh = async () => {
+  const handleRefresh = async (requestedBaseUrl = baseUrl) => {
     try {
-      const response = await fetchModels.mutateAsync(connection());
+      const response = await fetchModels.mutateAsync({ baseUrl: requestedBaseUrl.trim() });
       if (!response.ok) {
         toast.error(getResponseErrorMessage(response, t("settings.modelConfig.requestFailed")));
         return;
@@ -698,7 +697,7 @@ function NifflerGatewayPanel({
           ) : apiKeysQuery.isFetched && !activeApiKeys.length ? <p className="mt-2 text-[11px] text-muted-foreground">{t("settings.modelConfig.niffler.noApiKeys")}</p> : null}
         </div>
         <div className="mt-3 flex justify-end">
-          <Button type="button" size="sm" variant="outline" onClick={handleRefresh} disabled={loading || fetchModels.isPending}>
+          <Button type="button" size="sm" variant="outline" onClick={() => void handleRefresh()} disabled={loading || fetchModels.isPending}>
             {fetchModels.isPending ? <Loader2 className="size-3.5 animate-spin" /> : <RotateCw className="size-3.5" />}
             {t("settings.modelConfig.niffler.refreshModels")}
           </Button>
