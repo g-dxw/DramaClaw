@@ -189,6 +189,138 @@ def _newapi_context_for_error(context: dict[str, object]) -> str:
     )
 
 
+def _newapi_image_sse_error_message(event: dict[str, Any]) -> str:
+    error = event.get("error")
+    if isinstance(error, dict):
+        message = str(error.get("message") or error.get("detail") or "").strip()
+        if message:
+            return message
+    elif error:
+        return str(error).strip()
+    return str(event.get("message") or event.get("detail") or "").strip()
+
+
+def _newapi_image_sse_event_type(event_name: str, event: dict[str, Any]) -> str:
+    return str(event.get("type") or event.get("event") or event_name).strip()
+
+
+def _newapi_image_result_from_sse(text: str) -> dict[str, Any]:
+    """Normalize OpenAI image SSE events into the existing Images JSON shape."""
+    frames: list[tuple[str, dict[str, Any]]] = []
+    completed_event: dict[str, Any] | None = None
+    for block in re.split(r"\r?\n\r?\n", text or ""):
+        event_name = next(
+            (
+                line[6:].strip()
+                for line in block.splitlines()
+                if line.startswith("event:")
+            ),
+            "",
+        )
+        data = "\n".join(
+            line[5:].strip()
+            for line in block.splitlines()
+            if line.startswith("data:")
+        ).strip()
+        if not data or data == "[DONE]":
+            continue
+        try:
+            event = json.loads(data)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        frames.append((event_name, event))
+
+    # Some dev proxies preserve SSE lines but collapse the blank line between
+    # frames. In that shape, block parsing joins several `data:` JSON objects
+    # and cannot decode them. Fall back to parsing each one-line data frame.
+    has_terminal_frame = any(
+        event_type == "error"
+        or event_type.endswith(".failed")
+        or event_type.endswith(".completed")
+        for event_type in (
+            _newapi_image_sse_event_type(event_name, event)
+            for event_name, event in frames
+        )
+    )
+    if not has_terminal_frame:
+        event_name = ""
+        for line in (text or "").splitlines():
+            if line.startswith("event:"):
+                event_name = line[6:].strip()
+                continue
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if not data or data == "[DONE]":
+                continue
+            try:
+                event = json.loads(data)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(event, dict):
+                frames.append((event_name, event))
+                event_name = ""
+
+    observed_event_types: list[str] = []
+    for event_name, event in frames:
+        event_type = _newapi_image_sse_event_type(event_name, event)
+        if event_type:
+            observed_event_types.append(event_type)
+        if event_type == "error" or event_type.endswith(".failed"):
+            return {
+                "error": {
+                    "message": _newapi_image_sse_error_message(event)
+                    or "image generation stream failed"
+                }
+            }
+        if event_type.endswith(".completed"):
+            completed_event = event
+
+    if completed_event is None:
+        observed = ", ".join(dict.fromkeys(observed_event_types)) or "none"
+        return {
+            "error": {
+                "message": (
+                    "image generation stream ended without a completed event; "
+                    f"observed events: {observed}"
+                )
+            }
+        }
+
+    data = completed_event.get("data")
+    if isinstance(data, list) and data:
+        return completed_event
+
+    image_item: dict[str, Any] = {}
+    for key in ("b64_json", "url", "image_url", "output_format"):
+        value = completed_event.get(key)
+        if value:
+            image_item[key] = value
+    if not image_item:
+        return {"error": {"message": "image generation completed without image data"}}
+
+    result: dict[str, Any] = {"data": [image_item]}
+    for key in ("id", "request_id", "requestId", "created", "usage"):
+        value = completed_event.get(key)
+        if value is not None:
+            result[key] = value
+    return result
+
+
+def _newapi_image_response_payload(response: Any) -> dict[str, Any]:
+    headers = getattr(response, "headers", {}) or {}
+    content_type = str(headers.get("content-type") or "").lower()
+    response_text = str(getattr(response, "text", "") or "")
+    if "text/event-stream" in content_type or re.search(
+        r"^\s*(?:event|data):", response_text, re.MULTILINE
+    ):
+        return _newapi_image_result_from_sse(response_text)
+    result = response.json()
+    return result if isinstance(result, dict) else {}
+
+
 def _beat_display_sort_key(beat: dict) -> tuple[int, int]:
     return (beat_order_value(beat), int(beat.get("beat_number", 0) or 0))
 
@@ -372,6 +504,15 @@ def _newapi_image_model_supports_quality(model: str | None) -> bool:
         "image-2",
         "image-2-official",
     } or "gpt-image" in model_name
+
+
+def _newapi_image_model_requires_stream(model: str | None) -> bool:
+    return str(model or "").strip().lower() in {
+        "lingshan-g2",
+        "gpt-image-2",
+        "image-2",
+        "image-2-official",
+    }
 
 
 def _image_credit_billing_params(
@@ -3436,6 +3577,11 @@ async def _call_newapi_image_api(
         request_path = "/images/edits"
     else:
         request_path = "/images/generations"
+        if _newapi_image_model_requires_stream(model):
+            # The configured GPT Image 2 Niffler channel completes reliably via
+            # its streaming execution path. Keep edits and other models on the
+            # existing JSON path until their stream contracts are verified.
+            payload["stream"] = True
 
     from novelvideo.media_model_request_schema import apply_media_request_schema
 
@@ -3560,7 +3706,7 @@ async def _call_newapi_image_api(
             response.raise_for_status()
             response_headers = getattr(response, "headers", {}) or {}
             provider_request_id = _newapi_request_id_from_headers(response_headers)
-            result = response.json()
+            result = _newapi_image_response_payload(response)
             logger.info(
                 "DramaClawAPI image POST parsed: data_count=%d keys=%s",
                 len(result.get("data") or []),
@@ -3579,12 +3725,15 @@ async def _call_newapi_image_api(
 
             data = result.get("data") or []
             if not data:
+                error_detail = _newapi_image_sse_error_message(result)
                 await _refund(
                     reservation_id,
                     "newapi_image_api",
                     "missing_data",
                     request_id=provider_request_id,
                 )
+                if error_detail:
+                    return None, "", f"DramaClawAPI Images error: {error_detail}"
                 return None, "", f"DramaClawAPI Images response missing data: {sorted(result.keys())}"
 
             first = data[0] or {}
