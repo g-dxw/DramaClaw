@@ -424,11 +424,20 @@ def test_newapi_image_call_sends_gpt_image2_params(monkeypatch):
     posted = {}
 
     class FakeResponse:
+        headers = {"content-type": "text/event-stream", "x-request-id": "req-stream"}
+        text = (
+            'event: image_generation.partial_image\n'
+            'data: {"b64_json":"preview"}\n'
+            'event: image_generation.completed\n'
+            f'data: {{"b64_json":"{base64.b64encode(b"image-bytes").decode()}"}}\n\n'
+            'data: [DONE]\n\n'
+        )
+
         def raise_for_status(self):
             return None
 
         def json(self):
-            return {"data": [{"b64_json": base64.b64encode(b"image-bytes").decode()}]}
+            raise AssertionError("SSE response must not use response.json()")
 
     class FakeAsyncClient:
         def __init__(self, *args, **kwargs):
@@ -470,7 +479,78 @@ def test_newapi_image_call_sends_gpt_image2_params(monkeypatch):
     assert posted["json"]["prompt"] == "portrait prompt"
     assert posted["json"]["quality"] == "medium"
     assert posted["json"]["size"] == "768x1024"
+    assert posted["json"]["stream"] is True
     assert "extra_fields" not in posted["json"]
+
+
+def test_newapi_image_sse_parser_handles_mixed_frame_separators():
+    from novelvideo.generators import nanobanana_grid
+
+    image_b64 = base64.b64encode(b"image-bytes").decode()
+    result = nanobanana_grid._newapi_image_result_from_sse(
+        'event: image_generation.partial_image\n'
+        'data: {"b64_json":"preview-1"}\n\n'
+        'event: image_generation.partial_image\n'
+        'data: {"b64_json":"preview-2"}\n'
+        'event: image_generation.completed\n'
+        f'data: {{"b64_json":"{image_b64}"}}\n'
+    )
+
+    assert result == {"data": [{"b64_json": image_b64}]}
+
+
+def test_newapi_image_streaming_is_limited_to_gpt_image2_models():
+    from novelvideo.generators import nanobanana_grid
+
+    assert nanobanana_grid._newapi_image_model_requires_stream("LingShan-G2") is True
+    assert nanobanana_grid._newapi_image_model_requires_stream("gpt-image-2") is True
+    assert nanobanana_grid._newapi_image_model_requires_stream("gpt-image-1") is False
+
+
+def test_newapi_image_call_surfaces_sse_failure_message(monkeypatch):
+    import httpx
+    from novelvideo.generators import nanobanana_grid
+
+    class FakeResponse:
+        headers = {"content-type": "text/event-stream"}
+        text = (
+            'event: image_generation.failed\n'
+            'data: {"error":{"message":"upstream image stream rejected"}}\n\n'
+        )
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            raise AssertionError("SSE response must not use response.json()")
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return None
+
+        async def post(self, url, *, headers, json):
+            return FakeResponse()
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
+
+    image_bytes, _text, error = run_async(
+        nanobanana_grid._call_newapi_image_api(
+            api_key="newapi-token",
+            model="LingShan-G2",
+            prompt="portrait prompt",
+            image_config={"aspect_ratio": "16:9", "image_size": "2K"},
+            base_url="http://newapi.test/v1",
+        )
+    )
+
+    assert image_bytes is None
+    assert error == "DramaClawAPI Images error: upstream image stream rejected"
 
 
 def test_newapi_image_call_reports_transport_exception_type(monkeypatch):
@@ -706,6 +786,7 @@ def test_newapi_image_call_relays_reference_images(monkeypatch):
     ]
     assert posted["json"]["output_format"] == "png"
     assert posted["json"]["input_fidelity"] == "high"
+    assert "stream" not in posted["json"]
     assert "extra_fields" not in posted["json"]
 
 
