@@ -204,7 +204,7 @@ Cloudinary 的 Cloud name、API Key、API Secret 可以在 Cloudinary 控制台�
 
 | 现象 | 处理 |
 |---|---|
-| 保存官方渠道后仍调用旧 key | 确认当前生效渠道是否为“官方渠道”；新任务会读取最新本地配置，已在运行中的任务不会强制中途切换。Cognee 已初始化时需要重启 DramaClaw。 |
+| 保存 Niffler 配置后仍调用旧 key | 确认当前登录用户的 Niffler Key 和模型默认值已保存；新任务会在打开 Cognee 项目图谱前重新读取当前用户配置，已在运行中的任务不会强制中途切换。无需重启 DramaClaw。 |
 | 本地 NewAPI 初始化失败 | 确认本地 NewAPI 服务已启动、SQLite 文件目录可写、`NEWAPI_PROVISIONER_ENABLED=true` 是否生效。 |
 | 已初始化 NewAPI 后再次填密码点击初始化 | 不会修改已有管理员密码；密码只在首次初始化时使用。 |
 | NewAPI 报 `No available channel for model ...` | 对应逻辑模型没有写入 NewAPI 渠道，或渠道未启用，或模型映射保存失败。 |

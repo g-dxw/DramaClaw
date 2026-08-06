@@ -7,8 +7,9 @@ keeps its deployment environment as the sole credential source.
 
 from __future__ import annotations
 
-import os
+import hashlib
 import json
+import os
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -226,6 +227,53 @@ def _normalize_niffler_overrides(value: dict[str, Any] | None) -> dict[str, str]
     return normalized
 
 
+def _active_niffler_user_id(user_id: str | None = None) -> str:
+    explicit = str(user_id or "").strip()
+    if explicit:
+        return explicit
+    try:
+        from novelvideo.ports.local.auth import current_niffler_user_id
+
+        return str(current_niffler_user_id() or "").strip()
+    except Exception:
+        return ""
+
+
+def _niffler_user_setting_key(user_id: str, name: str) -> str:
+    digest = hashlib.sha256(str(user_id).encode("utf-8")).hexdigest()[:32]
+    return f"niffler_user_{digest}_{name}"
+
+
+def _niffler_user_settings(settings: dict[str, str], user_id: str) -> dict[str, Any] | None:
+    defaults_key = _niffler_user_setting_key(user_id, "model_defaults")
+    overrides_key = _niffler_user_setting_key(user_id, "model_overrides")
+    embedding_model_key = _niffler_user_setting_key(user_id, "embedding_model")
+    embedding_dimensions_key = _niffler_user_setting_key(user_id, "embedding_dimensions")
+    embedding_batch_size_key = _niffler_user_setting_key(user_id, "embedding_batch_size")
+    keys = {
+        defaults_key,
+        overrides_key,
+        embedding_model_key,
+        embedding_dimensions_key,
+        embedding_batch_size_key,
+    }
+    if not any(key in settings for key in keys):
+        return None
+    return {
+        "defaults": _normalize_niffler_defaults(
+            _decode_string_map(settings.get(defaults_key))
+        ),
+        "overrides": _normalize_niffler_overrides(
+            _decode_string_map(settings.get(overrides_key))
+        ),
+        "embedding": {
+            "model": str(settings.get(embedding_model_key, "")).strip(),
+            "dimensions": _int_setting(settings.get(embedding_dimensions_key), 0),
+            "batchSize": _int_setting(settings.get(embedding_batch_size_key), 10),
+        },
+    }
+
+
 def save_niffler_gateway(
     *,
     base_url: str,
@@ -236,6 +284,7 @@ def save_niffler_gateway(
     embedding_dimensions: int | str = 0,
     embedding_batch_size: int | str = 10,
     activate: bool = True,
+    user_id: str | None = None,
 ) -> dict[str, Any]:
     clean_base_url = normalize_relay_base_url(base_url)
     clean_api_key = normalize_api_key(api_key)
@@ -254,24 +303,154 @@ def save_niffler_gateway(
         raise ValueError("embeddingDimensions must be positive")
     if batch_size <= 0:
         raise ValueError("embeddingBatchSize must be positive")
-    values = {
-        "niffler_base_url": clean_base_url,
-        "niffler_api_key": clean_api_key,
-        "niffler_model_defaults": json.dumps(
-            normalized_defaults, ensure_ascii=False, separators=(",", ":")
-        ),
-        "niffler_model_overrides": json.dumps(
-            normalized_overrides, ensure_ascii=False, separators=(",", ":")
-        ),
-        "niffler_embedding_model": clean_embedding_model,
-        "niffler_embedding_dimensions": str(dimensions if clean_embedding_model else ""),
-        "niffler_embedding_batch_size": str(batch_size),
-    }
+    save_niffler_connection(
+        base_url=clean_base_url,
+        api_key=clean_api_key,
+        activate=activate,
+        user_id=user_id,
+    )
+    save_niffler_mappings(
+        defaults=normalized_defaults,
+        overrides=normalized_overrides,
+        activate=activate,
+        user_id=user_id,
+    )
+    save_niffler_embedding_config(
+        model=clean_embedding_model,
+        dimensions=dimensions,
+        batch_size=batch_size,
+        activate=activate,
+        user_id=user_id,
+    )
+    return get_niffler_settings(user_id=_active_niffler_user_id(user_id))
+
+
+def save_niffler_connection(
+    *,
+    base_url: str,
+    api_key: str,
+    activate: bool = True,
+    user_id: str | None = None,
+) -> dict[str, Any]:
+    clean_base_url = normalize_relay_base_url(base_url)
+    clean_api_key = normalize_api_key(api_key)
+    if not clean_base_url:
+        raise ValueError("baseUrl is required")
+    if not clean_api_key:
+        raise ValueError("apiKey is required")
+
+    active_user_id = _active_niffler_user_id(user_id)
+    values = {"niffler_base_url": clean_base_url}
+    if not active_user_id or active_user_id == "local":
+        values["niffler_api_key"] = clean_api_key
     if activate:
         values["model_gateway_mode"] = MODE_NIFFLER
     _write_many(values)
     _delete_settings(["official_newapi_api_key"])
-    return get_niffler_settings()
+    return get_niffler_settings(user_id=active_user_id)
+
+
+def save_niffler_mappings(
+    *,
+    defaults: dict[str, Any] | None = None,
+    overrides: dict[str, Any] | None = None,
+    activate: bool = True,
+    user_id: str | None = None,
+) -> dict[str, Any]:
+    active_user_id = _active_niffler_user_id(user_id)
+    current = get_niffler_settings(user_id=active_user_id)
+    merged_defaults = dict(current.get("defaults") or {})
+    for category, model in (defaults or {}).items():
+        clean_category = str(category or "").strip().lower()
+        clean_model = str(model or "").strip()
+        if clean_category not in NIFFLER_MODEL_CATEGORIES:
+            continue
+        if clean_model:
+            merged_defaults[clean_category] = clean_model
+        else:
+            merged_defaults.pop(clean_category, None)
+    merged_overrides = dict(current.get("overrides") or {})
+    for slot, model in (overrides or {}).items():
+        clean_slot = str(slot or "").strip()
+        clean_model = str(model or "").strip()
+        if not clean_slot:
+            continue
+        if clean_model:
+            merged_overrides[clean_slot] = clean_model
+        else:
+            merged_overrides.pop(clean_slot, None)
+    normalized_defaults = _normalize_niffler_defaults(merged_defaults)
+    normalized_overrides = _normalize_niffler_overrides(merged_overrides)
+    values: dict[str, str] = {}
+    if active_user_id and active_user_id != "local":
+        values.update(
+            {
+                _niffler_user_setting_key(active_user_id, "model_defaults"): json.dumps(
+                    normalized_defaults, ensure_ascii=False, separators=(",", ":")
+                ),
+                _niffler_user_setting_key(active_user_id, "model_overrides"): json.dumps(
+                    normalized_overrides, ensure_ascii=False, separators=(",", ":")
+                ),
+            }
+        )
+    else:
+        values.update(
+            {
+                "niffler_model_defaults": json.dumps(
+                    normalized_defaults, ensure_ascii=False, separators=(",", ":")
+                ),
+                "niffler_model_overrides": json.dumps(
+                    normalized_overrides, ensure_ascii=False, separators=(",", ":")
+                ),
+            }
+        )
+    if activate:
+        values["model_gateway_mode"] = MODE_NIFFLER
+    _write_many(values)
+    _delete_settings(["official_newapi_api_key"])
+    return get_niffler_settings(user_id=active_user_id)
+
+
+def save_niffler_embedding_config(
+    *,
+    model: str,
+    dimensions: int | str,
+    batch_size: int | str = 10,
+    activate: bool = True,
+    user_id: str | None = None,
+) -> dict[str, Any]:
+    clean_model = str(model or "").strip()
+    normalized_dimensions = _int_setting(str(dimensions), 0)
+    normalized_batch_size = _int_setting(str(batch_size), 10)
+    if clean_model and normalized_dimensions <= 0:
+        raise ValueError("embeddingDimensions must be positive")
+    if normalized_batch_size <= 0:
+        raise ValueError("embeddingBatchSize must be positive")
+
+    active_user_id = _active_niffler_user_id(user_id)
+    if active_user_id and active_user_id != "local":
+        values = {
+            _niffler_user_setting_key(active_user_id, "embedding_model"): clean_model,
+            _niffler_user_setting_key(active_user_id, "embedding_dimensions"): str(
+                normalized_dimensions if clean_model else ""
+            ),
+            _niffler_user_setting_key(active_user_id, "embedding_batch_size"): str(
+                normalized_batch_size
+            ),
+        }
+    else:
+        values = {
+            "niffler_embedding_model": clean_model,
+            "niffler_embedding_dimensions": str(
+                normalized_dimensions if clean_model else ""
+            ),
+            "niffler_embedding_batch_size": str(normalized_batch_size),
+        }
+    if activate:
+        values["model_gateway_mode"] = MODE_NIFFLER
+    _write_many(values)
+    _delete_settings(["official_newapi_api_key"])
+    return get_niffler_settings(user_id=active_user_id)
 
 
 def _decode_string_map(value: str | None) -> dict[str, str]:
@@ -290,22 +469,73 @@ def _decode_string_map(value: str | None) -> dict[str, str]:
     }
 
 
-def get_niffler_settings() -> dict[str, Any]:
+def get_niffler_settings(*, user_id: str | None = None) -> dict[str, Any]:
     settings = _read_all()
+    active_user_id = _active_niffler_user_id(user_id)
+    scoped = (
+        _niffler_user_settings(settings, active_user_id)
+        if active_user_id and active_user_id != "local"
+        else None
+    )
+    user_scoped = bool(active_user_id and active_user_id != "local")
+    session_key = ""
+    if active_user_id:
+        try:
+            from novelvideo.ports.local.auth import current_niffler_api_key
+
+            session_key = normalize_api_key(current_niffler_api_key())
+        except Exception:
+            session_key = ""
+    defaults = (
+        scoped["defaults"]
+        if scoped is not None
+        else (
+            {}
+            if user_scoped
+            else _normalize_niffler_defaults(
+                _decode_string_map(settings.get("niffler_model_defaults"))
+            )
+        )
+    )
+    overrides = (
+        scoped["overrides"]
+        if scoped is not None
+        else (
+            {}
+            if user_scoped
+            else _normalize_niffler_overrides(
+                _decode_string_map(settings.get("niffler_model_overrides"))
+            )
+        )
+    )
+    embedding = (
+        scoped["embedding"]
+        if scoped is not None
+        else (
+            {"model": "", "dimensions": 0, "batchSize": 10}
+            if user_scoped
+            else {
+                "model": str(settings.get("niffler_embedding_model", "")).strip(),
+                "dimensions": _int_setting(settings.get("niffler_embedding_dimensions"), 0),
+                "batchSize": _int_setting(settings.get("niffler_embedding_batch_size"), 10),
+            }
+        )
+    )
     return {
-        "baseUrl": normalize_relay_base_url(settings.get("niffler_base_url", "")),
-        "apiKey": normalize_api_key(settings.get("niffler_api_key", "")),
-        "defaults": _normalize_niffler_defaults(
-            _decode_string_map(settings.get("niffler_model_defaults"))
+        "baseUrl": normalize_relay_base_url(
+            settings.get("niffler_base_url", "")
+            or os.environ.get("NIFFLER_AUTH_BASE_URL", "")
+            or os.environ.get("NIFFLER_PUBLIC_URL", "")
         ),
-        "overrides": _normalize_niffler_overrides(
-            _decode_string_map(settings.get("niffler_model_overrides"))
+        "apiKey": session_key
+        or (
+            ""
+            if active_user_id and active_user_id != "local"
+            else normalize_api_key(settings.get("niffler_api_key", ""))
         ),
-        "embedding": {
-            "model": str(settings.get("niffler_embedding_model", "")).strip(),
-            "dimensions": _int_setting(settings.get("niffler_embedding_dimensions"), 0),
-            "batchSize": _int_setting(settings.get("niffler_embedding_batch_size"), 10),
-        },
+        "defaults": defaults,
+        "overrides": overrides,
+        "embedding": embedding,
     }
 
 
@@ -851,6 +1081,9 @@ def get_effective_cognee_embedding_config(
                     upstream_model=model,
                     batch_size=str(int(embedding.get("batchSize") or 10)),
                 )
+            active_user_id = _active_niffler_user_id()
+            if active_user_id and active_user_id != "local":
+                raise RuntimeError("Niffler embedding model is not configured")
     if saved:
         saved_batch_size = str(
             saved.get("batchSize")

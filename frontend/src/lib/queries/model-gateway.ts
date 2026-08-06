@@ -135,6 +135,11 @@ export interface SaveNifflerConfigInput extends NifflerConnectionInput {
   embedding: NifflerEmbeddingConfig;
 }
 
+export interface SaveNifflerMappingsInput {
+  defaults: Record<string, string>;
+  overrides: Record<string, string>;
+}
+
 export interface NewApiDatabaseConfigInput {
   sqlDsn?: string;
   sqlitePath?: string;
@@ -315,6 +320,45 @@ export function useProbeNifflerEmbedding() {
       api
         .post("api/v1/model-gateway/niffler/embedding/probe", { json: input, timeout: 60_000 })
         .json<OkResponse<{ model: string; dimensions: number; legacyCompatible: boolean }> | ErrorResponse>(),
+  });
+}
+
+export function useSaveNifflerConnection() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (input: NifflerConnectionInput) =>
+      api
+        .post("api/v1/model-gateway/niffler/connection", { json: input, timeout: 30_000 })
+        .json<OkResponse<ModelGatewayConfig> | ErrorResponse>(),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: queryKeys.modelGateway() });
+    },
+  });
+}
+
+export function useSaveNifflerMappings() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (input: SaveNifflerMappingsInput) =>
+      api
+        .post("api/v1/model-gateway/niffler/mappings", { json: input, timeout: 30_000 })
+        .json<OkResponse<ModelGatewayConfig> | ErrorResponse>(),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: queryKeys.modelGateway() });
+    },
+  });
+}
+
+export function useSaveNifflerEmbedding() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (input: NifflerEmbeddingConfig) =>
+      api
+        .post("api/v1/model-gateway/niffler/embedding/config", { json: input, timeout: 30_000 })
+        .json<OkResponse<ModelGatewayConfig> | ErrorResponse>(),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: queryKeys.modelGateway() });
+    },
   });
 }
 
