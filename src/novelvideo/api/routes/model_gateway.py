@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 import httpx
@@ -18,7 +19,9 @@ from novelvideo.model_gateway_settings import (
     normalize_relay_base_url,
     normalize_api_key,
     get_niffler_settings,
-    save_niffler_gateway,
+    save_niffler_connection,
+    save_niffler_mappings,
+    save_niffler_embedding_config,
     save_media_relay_config,
     save_custom_newapi_gateway,
     save_newapi_database_config,
@@ -49,6 +52,27 @@ from novelvideo.newapi_provisioner import (
 
 router = APIRouter(prefix="/model-gateway")
 logger = logging.getLogger("novelvideo.api.model_gateway")
+
+
+async def get_model_gateway_user(request: Request) -> dict:
+    """Resolve the current user while preserving CE's explicit no-auth mode.
+
+    The production Niffler deployment registers the auth port and requires a
+    session. Isolated CE tests and legacy no-auth installs may assemble this
+    router without bootstrapping ports; those remain the local single user.
+    """
+    try:
+        return await get_api_user(request)
+    except HTTPException as exc:
+        auth_required = os.environ.get("DRAMACLAW_AUTH_REQUIRED", "0").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
+        if exc.status_code == 503 and not auth_required:
+            return {"id": "local", "user_id": "local", "username": "local", "role": "owner"}
+        raise
 
 
 CUSTOM_MEDIA_MODEL_NAMES = {
@@ -89,7 +113,12 @@ class NifflerEmbeddingBody(BaseModel):
 class NifflerConfigBody(NifflerConnectionBody):
     defaults: dict[str, str] = Field(default_factory=dict)
     overrides: dict[str, str] = Field(default_factory=dict)
-    embedding: NifflerEmbeddingBody = Field(default_factory=NifflerEmbeddingBody)
+    embedding: NifflerEmbeddingBody | None = None
+
+
+class NifflerMappingsBody(BaseModel):
+    defaults: dict[str, str] = Field(default_factory=dict)
+    overrides: dict[str, str] = Field(default_factory=dict)
 
 
 class NifflerEmbeddingProbeBody(NifflerConnectionBody):
@@ -233,7 +262,9 @@ def _niffler_credentials(body: NifflerConnectionBody, session_api_key: str = "")
     return base_url, api_key
 
 
-async def _fetch_niffler_models(base_url: str, api_key: str) -> list[dict[str, Any]]:
+async def _fetch_niffler_runnable_models(
+    base_url: str, api_key: str
+) -> list[dict[str, Any]]:
     headers = {"Authorization": f"Bearer {api_key}"}
     async with httpx.AsyncClient(timeout=15.0, trust_env=False) as client:
         response = await client.get(f"{base_url}/models", headers=headers)
@@ -252,7 +283,13 @@ async def _fetch_niffler_models(base_url: str, api_key: str) -> list[dict[str, A
                     "capabilities": [],
                     "health": None,
                 }
+    return sorted(models.values(), key=lambda item: item["id"].lower())
 
+
+async def _fetch_niffler_models(base_url: str, api_key: str) -> list[dict[str, Any]]:
+    runnable_models = await _fetch_niffler_runnable_models(base_url, api_key)
+    models = {item["id"]: item for item in runnable_models}
+    async with httpx.AsyncClient(timeout=15.0, trust_env=False) as client:
         public_base = base_url[:-3] if base_url.endswith("/v1") else base_url
         try:
             catalog_response = await client.get(
@@ -291,6 +328,103 @@ async def _fetch_niffler_models(base_url: str, api_key: str) -> list[dict[str, A
     return sorted(models.values(), key=lambda item: item["id"].lower())
 
 
+def _normalize_niffler_available_models(
+    raw_models: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    models: dict[str, dict[str, Any]] = {}
+    for item in raw_models:
+        if not isinstance(item, dict):
+            continue
+        model_id = str(item.get("name") or item.get("id") or "").strip()
+        if not model_id:
+            continue
+        raw_capabilities = item.get("supported_capabilities")
+        if isinstance(raw_capabilities, list):
+            capabilities = [
+                str(value).strip() for value in raw_capabilities if str(value).strip()
+            ]
+        elif isinstance(raw_capabilities, dict):
+            capabilities = [
+                str(name).strip()
+                for name, enabled in raw_capabilities.items()
+                if enabled and str(name).strip()
+            ]
+        else:
+            capabilities = []
+        config = item.get("config") if isinstance(item.get("config"), dict) else {}
+        model_type = str(config.get("model_type") or "").strip()
+        if model_type and model_type not in capabilities:
+            capabilities.append(model_type)
+        models[model_id] = {
+            "id": model_id,
+            "displayName": str(item.get("display_name") or model_id),
+            "capabilities": capabilities,
+            "health": item.get("health"),
+        }
+    return sorted(models.values(), key=lambda item: item["id"].lower())
+
+
+def _merge_niffler_runnable_and_available_models(
+    runnable_models: list[dict[str, Any]],
+    available_models: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    runnable_by_id = {model["id"]: model for model in runnable_models}
+    runtime_filtered_capabilities = {
+        "text",
+        "chat",
+        "completion",
+        "llm",
+        "vision",
+        "multimodal",
+        "vl",
+        "image",
+        "image_generation",
+        "image-generation",
+        "image_edit",
+        "image-edit",
+    }
+    runtime_unfiltered_capabilities = {
+        "embedding",
+        "embeddings",
+        "text_embedding",
+        "text-embedding",
+        "video",
+        "video_generation",
+        "video-generation",
+        "audio",
+        "tts",
+        "speech",
+        "music",
+        "rerank",
+        "reranking",
+    }
+    merged = []
+    for metadata in available_models:
+        capabilities = {
+            str(value).strip().lower()
+            for value in metadata.get("capabilities") or []
+            if str(value).strip()
+        }
+        if capabilities & runtime_filtered_capabilities:
+            requires_runtime_filter = True
+        elif capabilities & runtime_unfiltered_capabilities:
+            requires_runtime_filter = False
+        else:
+            # Accessory-only or capability-less models are treated as text.
+            requires_runtime_filter = True
+        runnable = runnable_by_id.get(metadata["id"])
+        if requires_runtime_filter and runnable is None:
+            continue
+        merged.append(
+            {
+                **metadata,
+                "health": metadata.get("health")
+                or (runnable.get("health") if runnable else None),
+            }
+        )
+    return sorted(merged, key=lambda item: item["id"].lower())
+
+
 async def _probe_niffler_embedding(base_url: str, api_key: str, model: str) -> int:
     clean_model = str(model or "").strip()
     if not clean_model:
@@ -308,6 +442,16 @@ async def _probe_niffler_embedding(base_url: str, api_key: str, model: str) -> i
     if not isinstance(vector, list) or not vector:
         raise ValueError("embedding response did not contain a vector")
     return len(vector)
+
+
+def _niffler_embedding_probe_error(exc: httpx.HTTPStatusError) -> str:
+    if exc.response.status_code == 403:
+        return (
+            "Niffler embedding probe failed: HTTP 403; "
+            "the current Niffler API key or user group must allow "
+            "openai:embedding and the selected embedding model"
+        )
+    return f"Niffler embedding probe failed: HTTP {exc.response.status_code}"
 
 
 def _get_provisioner_config_from_request(
@@ -461,7 +605,7 @@ def _media_relay_status() -> dict[str, Any]:
 
 
 @router.get("/config")
-async def get_model_gateway_config() -> dict[str, Any]:
+async def get_model_gateway_config(user: dict = Depends(get_model_gateway_user)) -> dict[str, Any]:
     return {
         "ok": True,
         "data": {
@@ -476,13 +620,34 @@ async def get_model_gateway_config() -> dict[str, Any]:
 
 
 @router.post("/niffler/models")
-async def list_niffler_models(body: NifflerConnectionBody, user: dict = Depends(get_api_user)) -> dict[str, Any]:
+async def list_niffler_models(
+    body: NifflerConnectionBody,
+    request: Request,
+    user: dict = Depends(get_model_gateway_user),
+) -> dict[str, Any]:
     try:
         require_ce_settings_management()
         base_url, api_key = _niffler_credentials(body, session_api_key=str(user.get("niffler_api_key") or ""))
-        models = await _fetch_niffler_models(base_url, api_key)
+        cookie = resolve_auth_cookie_from_request(request)
+        niffler_user_id = str(user.get("niffler_user_id") or "").strip()
+        if cookie and niffler_user_id:
+            runnable_models = await _fetch_niffler_runnable_models(base_url, api_key)
+            raw_models = await get_auth_port().list_niffler_available_models(
+                cookie, niffler_user_id
+            )
+            available_models = _normalize_niffler_available_models(raw_models)
+            models = _merge_niffler_runnable_and_available_models(
+                runnable_models, available_models
+            )
+        else:
+            models = await _fetch_niffler_models(base_url, api_key)
     except PermissionError as exc:
         raise _permission_error(exc) from exc
+    except AuthError as exc:
+        status = 424 if exc.reason in {AuthFailureReason.REVOKED, AuthFailureReason.EXPIRED} else 401
+        raise HTTPException(
+            status_code=status, detail=exc.detail or "Niffler session is invalid"
+        ) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except httpx.HTTPStatusError as exc:
@@ -541,7 +706,7 @@ async def select_niffler_api_key(body: NifflerApiKeySelectBody, request: Request
 
 
 @router.post("/niffler/embedding/probe")
-async def probe_niffler_embedding(body: NifflerEmbeddingProbeBody, user: dict = Depends(get_api_user)) -> dict[str, Any]:
+async def probe_niffler_embedding(body: NifflerEmbeddingProbeBody, user: dict = Depends(get_model_gateway_user)) -> dict[str, Any]:
     try:
         require_ce_settings_management()
         base_url, api_key = _niffler_credentials(body, session_api_key=str(user.get("niffler_api_key") or ""))
@@ -553,7 +718,7 @@ async def probe_niffler_embedding(body: NifflerEmbeddingProbeBody, user: dict = 
     except httpx.HTTPStatusError as exc:
         raise HTTPException(
             status_code=502,
-            detail=f"Niffler embedding probe failed: HTTP {exc.response.status_code}",
+            detail=_niffler_embedding_probe_error(exc),
         ) from exc
     except httpx.HTTPError as exc:
         raise HTTPException(status_code=502, detail=f"Niffler connection failed: {exc}") from exc
@@ -567,35 +732,108 @@ async def probe_niffler_embedding(body: NifflerEmbeddingProbeBody, user: dict = 
     }
 
 
-@router.post("/niffler/config")
-async def save_niffler_config(body: NifflerConfigBody, user: dict = Depends(get_api_user)) -> dict[str, Any]:
+def _niffler_user_id(user: dict[str, Any]) -> str:
+    return str(user.get("niffler_user_id") or user.get("user_id") or user.get("id") or "")
+
+
+@router.post("/niffler/connection")
+async def save_niffler_connection_config(
+    body: NifflerConnectionBody,
+    user: dict = Depends(get_model_gateway_user),
+) -> dict[str, Any]:
     try:
         require_ce_settings_management()
-        base_url, api_key = _niffler_credentials(body, session_api_key=str(user.get("niffler_api_key") or ""))
-        embedding_model = body.embedding.model.strip()
-        dimensions = body.embedding.dimensions
-        if embedding_model and dimensions <= 0:
-            dimensions = await _probe_niffler_embedding(base_url, api_key, embedding_model)
-        save_niffler_gateway(
+        base_url, api_key = _niffler_credentials(
+            body,
+            session_api_key=str(user.get("niffler_api_key") or ""),
+        )
+        save_niffler_connection(
             base_url=base_url,
             api_key=api_key,
-            defaults=body.defaults,
-            overrides=body.overrides,
-            embedding_model=embedding_model,
-            embedding_dimensions=dimensions,
-            embedding_batch_size=body.embedding.batch_size,
             activate=True,
+            user_id=_niffler_user_id(user),
         )
         runtime = refresh_model_gateway_runtime()
     except PermissionError as exc:
         raise _permission_error(exc) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except httpx.HTTPStatusError as exc:
-        raise HTTPException(
-            status_code=502,
-            detail=f"Niffler embedding probe failed: HTTP {exc.response.status_code}",
-        ) from exc
+    return {"ok": True, "data": build_model_gateway_status(), "runtime": runtime}
+
+
+@router.post("/niffler/mappings")
+async def save_niffler_mappings_config(
+    body: NifflerMappingsBody,
+    user: dict = Depends(get_model_gateway_user),
+) -> dict[str, Any]:
+    try:
+        require_ce_settings_management()
+        save_niffler_mappings(
+            defaults=body.defaults,
+            overrides=body.overrides,
+            activate=True,
+            user_id=_niffler_user_id(user),
+        )
+        runtime = refresh_model_gateway_runtime()
+    except PermissionError as exc:
+        raise _permission_error(exc) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "data": build_model_gateway_status(), "runtime": runtime}
+
+
+@router.post("/niffler/embedding/config")
+async def save_niffler_embedding_configuration(
+    body: NifflerEmbeddingBody,
+    user: dict = Depends(get_model_gateway_user),
+) -> dict[str, Any]:
+    try:
+        require_ce_settings_management()
+        save_niffler_embedding_config(
+            model=body.model,
+            dimensions=body.dimensions,
+            batch_size=body.batch_size,
+            activate=True,
+            user_id=_niffler_user_id(user),
+        )
+        runtime = refresh_model_gateway_runtime()
+    except PermissionError as exc:
+        raise _permission_error(exc) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "data": build_model_gateway_status(), "runtime": runtime}
+
+
+@router.post("/niffler/config")
+async def save_niffler_config(body: NifflerConfigBody, user: dict = Depends(get_model_gateway_user)) -> dict[str, Any]:
+    try:
+        require_ce_settings_management()
+        base_url, api_key = _niffler_credentials(body, session_api_key=str(user.get("niffler_api_key") or ""))
+        save_niffler_connection(
+            base_url=base_url,
+            api_key=api_key,
+            activate=True,
+            user_id=_niffler_user_id(user),
+        )
+        save_niffler_mappings(
+            defaults=body.defaults,
+            overrides=body.overrides,
+            activate=True,
+            user_id=_niffler_user_id(user),
+        )
+        if body.embedding is not None and body.embedding.model.strip() and body.embedding.dimensions > 0:
+            save_niffler_embedding_config(
+                model=body.embedding.model,
+                dimensions=body.embedding.dimensions,
+                batch_size=body.embedding.batch_size,
+                activate=True,
+                user_id=_niffler_user_id(user),
+            )
+        runtime = refresh_model_gateway_runtime()
+    except PermissionError as exc:
+        raise _permission_error(exc) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except httpx.HTTPError as exc:
         raise HTTPException(status_code=502, detail=f"Niffler connection failed: {exc}") from exc
     return {

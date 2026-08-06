@@ -26,7 +26,6 @@ from novelvideo.model_gateway_settings import (
     save_custom_newapi_gateway,
     save_niffler_gateway,
     save_newapi_embedding_model_config,
-    save_official_newapi_key,
     set_model_gateway_mode,
 )
 from novelvideo.project_config import (

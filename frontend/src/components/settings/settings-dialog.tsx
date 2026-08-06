@@ -26,7 +26,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
   Select,
   SelectContent,
@@ -48,7 +48,9 @@ import {
   useNifflerApiKeys,
   useSelectNifflerApiKey,
   useProbeNifflerEmbedding,
-  useSaveNifflerConfig,
+  useSaveNifflerConnection,
+  useSaveNifflerMappings,
+  useSaveNifflerEmbedding,
   useInitCustomNewApi,
   useSaveCustomChannel,
   useSaveCustomChannelsBatch,
@@ -57,7 +59,6 @@ import {
   useSaveProviderChannels,
   useSaveMediaRelayConfig,
   useSyncProviderChannel,
-  type GatewayMode,
   type ModelGatewayConfig,
   type NifflerModelCatalogEntry,
   type NifflerApiKeyItem,
@@ -85,13 +86,16 @@ const MEDIA_STORAGE_PROVIDERS: MediaStorageProvider[] = ["aliyun_oss", "cloudina
 
 // Codex bridge remains disabled in the CE settings surface.
 const SHOW_CODEX_BRIDGE = false;
+// Keep the existing Local NewAPI implementation available without exposing it
+// in the Niffler-only settings surface.
+const SHOW_LOCAL_NEWAPI_SETTINGS = false;
 
 export function SettingsDialog({ open, onOpenChange }: SettingsDialogProps) {
   const { t } = useTranslation();
   const [page, setPage] = useState<"models" | "storage">("models");
   const statusQuery = useModelGatewayConfig(open);
   const settingsStatus = statusQuery.data?.data;
-  const modelConfigured = Boolean(settingsStatus?.effective.configured);
+  const modelConfigured = Boolean(settingsStatus?.niffler.configured);
   const mediaStorageConfigured = Boolean(settingsStatus?.mediaRelay?.configured);
 
   const pageStatus = (configured: boolean, label: string) => {
@@ -193,8 +197,6 @@ export function SettingsDialog({ open, onOpenChange }: SettingsDialogProps) {
   );
 }
 
-const GATEWAY_MODES: GatewayMode[] = ["niffler", "custom"];
-
 const DEFAULT_CUSTOM_NEWAPI_URL = "http://127.0.0.1:3000";
 const NIFFLER_MODEL_CATALOG_STORAGE_KEY = "dramaclawniffler-model-catalog-v1";
 
@@ -263,16 +265,7 @@ function ModelConfigSection({ open }: { open: boolean }) {
   const configQuery = useModelGatewayConfig(open);
   const config = configQuery.data?.data;
   const loading = configQuery.isLoading;
-  const modelGatewayMissing = config ? !config.effective.configured : false;
-
-  const [mode, setMode] = useState<GatewayMode>("niffler");
-  // Keep the selected tab aligned with the server-side gateway mode.
-  const serverMode = config?.mode;
-  useEffect(() => {
-    if (serverMode) {
-      setMode((current) => (current === serverMode ? current : serverMode));
-    }
-  }, [serverMode]);
+  const modelGatewayMissing = config ? !config.niffler.configured : false;
 
   // CE uses the local NewAPI admin address for custom channel management.
   const [customBaseUrl, setCustomBaseUrl] = useState(DEFAULT_CUSTOM_NEWAPI_URL);
@@ -311,15 +304,6 @@ function ModelConfigSection({ open }: { open: boolean }) {
             aria-label={t("settings.modelConfig.gatewayWarningIconLabel")}
           />
         ) : null}
-        {config ? (
-          <span className="ml-1 rounded bg-white/[0.06] px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
-            {t("settings.modelConfig.effectiveBadge", {
-              channel: t(`settings.modelConfig.modes.${config.effective.source}`, {
-                defaultValue: config.effective.source,
-              }),
-            })}
-          </span>
-        ) : null}
       </div>
 
       <p className="mt-2 text-xs leading-relaxed text-muted-foreground">
@@ -332,34 +316,19 @@ function ModelConfigSection({ open }: { open: boolean }) {
         </div>
       ) : null}
 
-      <Tabs
-        className="mt-4"
-        value={mode}
-        onValueChange={(value) => setMode(value as GatewayMode)}
-      >
-        <TabsList>
-          {GATEWAY_MODES.map((m) => (
-            <TabsTrigger key={m} value={m}>
-              {t(`settings.modelConfig.modes.${m}`)}
-            </TabsTrigger>
-          ))}
-        </TabsList>
-      </Tabs>
-
       <div className="mt-4">
-        {mode === "niffler" ? (
-          <NifflerGatewayPanel config={config} loading={loading} />
-        ) : (
+        <NifflerGatewayPanel config={config} loading={loading} />
+        {SHOW_LOCAL_NEWAPI_SETTINGS ? (
           <CustomGatewayPanel
             config={config}
             loading={loading}
             baseUrl={customBaseUrl}
           />
-        )}
+        ) : null}
       </div>
 
       {/* Local NewAPI keeps its existing provider/channel mapping workflow. */}
-      {mode === "custom" ? (
+      {SHOW_LOCAL_NEWAPI_SETTINGS ? (
         <FeatureModelsBlock
           newApiBaseUrl={customBaseUrl}
           database={customDatabase}
@@ -408,7 +377,7 @@ export function NifflerLegacyModelInput_REMOVED({
         <p className="mt-1 truncate text-[10px] text-muted-foreground">
           {[...selected.capabilities, selected.health ? `health: ${String(selected.health)}` : ""]
             .filter(Boolean)
-            .join(" �?") || "Available from /v1/models"}
+            .join(" · ") || "Available from /v1/models"}
         </p>
       ) : value ? (
         <p className="mt-1 text-[10px] text-amber-300/80">Saved/manual model ID (not in the current catalog)</p>
@@ -433,7 +402,10 @@ function formatNifflerHealth(health: unknown): string {
 }
 
 export function nifflerModelMatchesCategory(model: NifflerModelCatalogEntry, category: NifflerModelCategory) {
-  if (!model.capabilities.length) return true;
+  // A bare /v1/models entry does not tell us whether it supports vision,
+  // media generation, or embeddings. Keep it as a safe text candidate only;
+  // capability-specific selectors should require an explicit capability.
+  if (!model.capabilities.length) return category === "text";
   const capabilities = model.capabilities.map((value) => value.toLowerCase());
   const aliases: Record<NifflerModelCategory, string[]> = {
     text: ["text", "chat", "completion", "llm"],
@@ -463,6 +435,9 @@ function NifflerModelSelect({
   const selected = models.find((model) => model.id === value);
   const unavailable = Boolean(value) && !selected;
   const options = [...candidates];
+  if (value && selected && savedValues.has(value) && !candidates.some((model) => model.id === value)) {
+    options.unshift(selected);
+  }
   if (value && unavailable && savedValues.has(value)) {
     options.unshift({ id: value, displayName: value, capabilities: [], health: null });
   }
@@ -476,11 +451,11 @@ function NifflerModelSelect({
           {allowEmpty ? <SelectItem value="__none__">{placeholder || t("settings.modelConfig.niffler.notConfigured")}</SelectItem> : null}
           {options.map((model) => {
             const isUnavailable = !models.some((entry) => entry.id === model.id);
-            const metadata = [model.id, model.capabilities.join(", "), model.health ? "health: " + formatNifflerHealth(model.health) : ""].filter(Boolean).join(" �?");
+            const metadata = [model.id, model.capabilities.join(", "), model.health ? "health: " + formatNifflerHealth(model.health) : ""].filter(Boolean).join(" · ");
             return (
               <SelectItem key={id + "-" + model.id} value={model.id}>
                 <span className={cn("flex min-w-0 flex-col", isUnavailable && "text-amber-300")}>
-                  <span className="truncate">{model.displayName}{isUnavailable ? " �?" + t("settings.modelConfig.niffler.unavailableShort") : ""}</span>
+                  <span className="truncate">{model.displayName}{isUnavailable ? " · " + t("settings.modelConfig.niffler.unavailableShort") : ""}</span>
                   <span className="truncate text-[10px] text-muted-foreground">{metadata}</span>
                 </span>
               </SelectItem>
@@ -492,7 +467,7 @@ function NifflerModelSelect({
         <p className="mt-1 text-[10px] text-amber-300/80">{t("settings.modelConfig.niffler.unavailableSaved")}</p>
       ) : value && selected ? (
         <p className="mt-1 truncate text-[10px] text-muted-foreground">
-          {[...selected.capabilities, selected.health ? "health: " + formatNifflerHealth(selected.health) : ""].filter(Boolean).join(" �?") || t("settings.modelConfig.niffler.availableFromModels")}
+          {[...selected.capabilities, selected.health ? "health: " + formatNifflerHealth(selected.health) : ""].filter(Boolean).join(" · ") || t("settings.modelConfig.niffler.availableFromModels")}
         </p>
       ) : null}
       {!candidates.length && !value ? <p className="mt-1 text-[10px] text-amber-300/80">{t("settings.modelConfig.niffler.noCategoryModels")}</p> : null}
@@ -510,10 +485,12 @@ function NifflerGatewayPanel({
   const { t } = useTranslation();
   const niffler = config?.niffler;
   const fetchModels = useFetchNifflerModels();
-  const apiKeysQuery = useNifflerApiKeys(Boolean(config && niffler?.configured));
+  const apiKeysQuery = useNifflerApiKeys(Boolean(config && niffler?.baseUrl));
   const selectApiKey = useSelectNifflerApiKey();
   const probeEmbedding = useProbeNifflerEmbedding();
-  const saveNiffler = useSaveNifflerConfig();
+  const saveConnection = useSaveNifflerConnection();
+  const saveMappings = useSaveNifflerMappings();
+  const saveEmbedding = useSaveNifflerEmbedding();
   const [baseUrl, setBaseUrl] = useState("");
   const [models, setModels] = useState<NifflerModelCatalogEntry[]>(() => {
     try {
@@ -573,6 +550,83 @@ function NifflerGatewayPanel({
     baseUrl: baseUrl.trim(),
   });
 
+  const mappingPatch = (section: "cognee" | "text" | "vision" | "media") => {
+    if (section === "cognee") {
+      return {
+        defaults: {},
+        overrides: { COGNEE_LLM_MODEL: overrides.COGNEE_LLM_MODEL ?? "" },
+      };
+    }
+    if (section === "text" || section === "vision") {
+      const category = section;
+      const defaultsPatch = { [category]: defaults[category] ?? "" };
+      const overridesPatch: Record<string, string> = {};
+      for (const feature of FEATURE_MODEL_GROUPS.flatMap((group) => group.features)) {
+        if (feature.id === "COGNEE") continue;
+        if ((feature.requiresVision ? "vision" : "text") === category) {
+          const slot = nifflerFeatureSlot(feature);
+          overridesPatch[slot] = overrides[slot] ?? "";
+        }
+      }
+      return { defaults: defaultsPatch, overrides: overridesPatch };
+    }
+    const defaultsPatch: Record<string, string> = {};
+    const overridesPatch: Record<string, string> = {};
+    for (const category of ["image", "video", "audio"] as const) {
+      defaultsPatch[category] = defaults[category] ?? "";
+    }
+    for (const row of MEDIA_MODEL_ROWS) {
+      overridesPatch[row.model] = overrides[row.model] ?? "";
+    }
+    return { defaults: defaultsPatch, overrides: overridesPatch };
+  };
+
+  const textGroups = FEATURE_MODEL_GROUPS.map((group) => ({
+    ...group,
+    features: group.features.filter((feature) => !feature.requiresVision && feature.id !== "COGNEE"),
+  })).filter((group) => group.features.length > 0);
+  const visionGroups = FEATURE_MODEL_GROUPS.map((group) => ({
+    ...group,
+    features: group.features.filter((feature) => Boolean(feature.requiresVision)),
+  })).filter((group) => group.features.length > 0);
+
+  const applyCategory = (category: NifflerModelCategory) => {
+    const model = defaults[category]?.trim();
+    if (!model) return;
+    const next = { ...overrides };
+    if (category === "text" || category === "vision") {
+      for (const feature of FEATURE_MODEL_GROUPS.flatMap((group) => group.features)) {
+        if (feature.id === "COGNEE") continue;
+        if ((feature.requiresVision ? "vision" : "text") === category) {
+          next[nifflerFeatureSlot(feature)] = model;
+        }
+      }
+    } else if (category === "image" || category === "video" || category === "audio") {
+      for (const row of MEDIA_MODEL_ROWS.filter((item) => item.kind === category)) {
+        next[row.model] = model;
+      }
+    }
+    setOverrides(next);
+  };
+
+  const validateModels = (includeEmbedding = false) => {
+    if (!modelsLoaded) return true;
+    const availableIds = new Set(models.map((model) => model.id));
+    const selectedValues = [
+      ...Object.values(defaults),
+      ...Object.values(overrides),
+      ...(includeEmbedding ? [embeddingModel] : []),
+    ].filter(Boolean);
+    const unavailableValue = selectedValues.find(
+      (model) => !availableIds.has(model) && !savedModelValues.has(model),
+    );
+    if (unavailableValue) {
+      toast.error(t("settings.modelConfig.niffler.unavailableSelected", { model: unavailableValue }));
+      return false;
+    }
+    return true;
+  };
+
   const handleRefresh = async (requestedBaseUrl = baseUrl) => {
     try {
       const response = await fetchModels.mutateAsync({ baseUrl: requestedBaseUrl.trim() });
@@ -610,40 +664,60 @@ function NifflerGatewayPanel({
     }
   };
 
-  const handleSave = async () => {
-    if (!baseUrl.trim() || !savedApiKeyPreview || !defaults.text?.trim()) {
-      toast.error(t("settings.modelConfig.niffler.missingFields"));
+  const handleSaveConnection = async () => {
+    if (!baseUrl.trim() || !savedApiKeyPreview) {
+      toast.error(t("settings.modelConfig.niffler.connectionMissing"));
       return;
     }
-    if (modelsLoaded) {
-      const availableIds = new Set(models.map((model) => model.id));
-      const selectedValues = [...Object.values(defaults), ...Object.values(overrides), embeddingModel].filter(Boolean);
-      const unavailableValue = selectedValues.find((model) => !availableIds.has(model) && !savedModelValues.has(model));
-      if (unavailableValue) {
-        toast.error(t("settings.modelConfig.niffler.unavailableSelected", { model: unavailableValue }));
-        return;
-      }
-      if (defaults.text && !availableIds.has(defaults.text)) {
-        toast.error(t("settings.modelConfig.niffler.textModelUnavailable"));
-        return;
-      }
-    }
     try {
-      const response = await saveNiffler.mutateAsync({
-        ...connection(),
-        defaults,
-        overrides,
-        embedding: {
-          model: embeddingModel.trim(),
-          dimensions: embeddingDimensions,
-          batchSize: embeddingBatchSize,
-        },
+      const response = await saveConnection.mutateAsync(connection());
+      if (!response.ok) {
+        toast.error(getResponseErrorMessage(response, t("settings.modelConfig.requestFailed")));
+        return;
+      }
+      toast.success(t("settings.modelConfig.niffler.connectionSaved"));
+    } catch (error) {
+      toast.error(await getRequestErrorMessage(error, t("settings.modelConfig.requestFailed")));
+    }
+  };
+
+  const handleSaveMappings = async (section: "cognee" | "text" | "vision" | "media", successKey: string) => {
+    if (!validateModels()) return;
+    try {
+      const response = await saveMappings.mutateAsync({
+        ...mappingPatch(section),
       });
       if (!response.ok) {
         toast.error(getResponseErrorMessage(response, t("settings.modelConfig.requestFailed")));
         return;
       }
-      toast.success(t("settings.modelConfig.niffler.saved"));
+      toast.success(t(successKey));
+    } catch (error) {
+      toast.error(await getRequestErrorMessage(error, t("settings.modelConfig.requestFailed")));
+    }
+  };
+
+  const handleSaveEmbedding = async () => {
+    if (!embeddingModel.trim()) {
+      toast.error(t("settings.modelConfig.niffler.embeddingMissing"));
+      return;
+    }
+    if (embeddingDimensions <= 0) {
+      toast.error(t("settings.modelConfig.niffler.embeddingUnknown"));
+      return;
+    }
+    if (!validateModels(true)) return;
+    try {
+      const response = await saveEmbedding.mutateAsync({
+        model: embeddingModel.trim(),
+        dimensions: embeddingDimensions,
+        batchSize: embeddingBatchSize,
+      });
+      if (!response.ok) {
+        toast.error(getResponseErrorMessage(response, t("settings.modelConfig.requestFailed")));
+        return;
+      }
+      toast.success(t("settings.modelConfig.niffler.embeddingSaved"));
     } catch (error) {
       toast.error(await getRequestErrorMessage(error, t("settings.modelConfig.requestFailed")));
     }
@@ -696,129 +770,174 @@ function NifflerGatewayPanel({
             <p className="mt-2 text-[11px] text-amber-300">{t("settings.modelConfig.niffler.keysLoadFailed")}</p>
           ) : apiKeysQuery.isFetched && !activeApiKeys.length ? <p className="mt-2 text-[11px] text-muted-foreground">{t("settings.modelConfig.niffler.noApiKeys")}</p> : null}
         </div>
-        <div className="mt-3 flex justify-end">
+        <div className="mt-3 flex flex-wrap justify-end gap-2">
           <Button type="button" size="sm" variant="outline" onClick={() => void handleRefresh()} disabled={loading || fetchModels.isPending}>
             {fetchModels.isPending ? <Loader2 className="size-3.5 animate-spin" /> : <RotateCw className="size-3.5" />}
             {t("settings.modelConfig.niffler.refreshModels")}
           </Button>
+          <Button type="button" size="sm" onClick={handleSaveConnection} disabled={loading || saveConnection.isPending}>
+            {saveConnection.isPending ? <Loader2 className="size-3.5 animate-spin" /> : null}
+            {t("settings.modelConfig.niffler.connectionSave")}
+          </Button>
         </div>
       </div>
 
-      <div className="rounded-md border border-border/70 p-3">
-        <h4 className="text-xs font-medium text-foreground">{t("settings.modelConfig.niffler.defaultsTitle")}</h4>
-        <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">{modelsLoaded ? t("settings.modelConfig.niffler.catalogReady", { count: models.length }) : t("settings.modelConfig.niffler.catalogWaiting")}</p>
-        <div className="mt-3 grid grid-cols-2 gap-3">
-          {(["text", "vision", "image", "video", "audio"] as const).map((category) => (
-            <div key={category} className={category === "text" ? "col-span-2" : ""}>
-              <Label className="mb-1.5 text-[11px] text-muted-foreground">{t(`settings.modelConfig.niffler.categories.${category}`)}</Label>
-              <NifflerModelSelect id={`niffler-${category}`} value={defaults[category] ?? ""} onChange={(value) => setDefaults((current) => ({ ...current, [category]: value }))} models={models} savedValues={savedModelValues} category={category} />
-            </div>
-          ))}
+      <Tabs defaultValue="cognee" className="gap-3">
+        <div className="max-w-full overflow-x-auto pb-1">
+          <TabsList className="w-max min-w-full justify-start">
+            <TabsTrigger className="shrink-0 px-3" value="cognee">
+              {t("settings.modelConfig.niffler.tabs.cognee")}
+            </TabsTrigger>
+            <TabsTrigger className="shrink-0 px-3" value="text">
+              {t("settings.modelConfig.niffler.tabs.text")}
+            </TabsTrigger>
+            <TabsTrigger className="shrink-0 px-3" value="vision">
+              {t("settings.modelConfig.niffler.tabs.vision")}
+            </TabsTrigger>
+            <TabsTrigger className="shrink-0 px-3" value="media">
+              {t("settings.modelConfig.niffler.tabs.media")}
+            </TabsTrigger>
+          </TabsList>
         </div>
-        <div className="mt-3 flex flex-wrap gap-2">
-          {(["text", "vision", "image", "video", "audio"] as const).map((category) => (
-            <Button
-              key={category}
-              type="button"
-              size="sm"
-              variant="outline"
-              disabled={!defaults[category]?.trim()}
-              onClick={() => {
-                const model = defaults[category]?.trim();
-                if (!model) return;
-                const next = { ...overrides };
-                if (category === "text" || category === "vision") {
-                  for (const feature of FEATURE_MODEL_GROUPS.flatMap((group) => group.features)) {
-                    if ((feature.requiresVision ? "vision" : "text") === category) {
-                      next[nifflerFeatureSlot(feature)] = model;
-                    }
-                  }
-                } else {
-                  for (const row of MEDIA_MODEL_ROWS.filter((item) => item.kind === category)) {
-                    next[row.model] = model;
-                  }
-                }
-                setOverrides(next);
-              }}
-            >
-              {t("settings.modelConfig.niffler.applyCategory", { category: t(`settings.modelConfig.niffler.categories.${category}`) })}
+
+      <TabsContent value="cognee" className="rounded-md border border-border/70 p-3">
+        <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">{t("settings.modelConfig.featureModels.cogneeDescription")}</p>
+        <div className="mt-3 grid grid-cols-[minmax(170px,0.8fr)_minmax(0,1.2fr)_auto] items-start gap-3">
+          <Label className="pt-2 text-[11px] text-muted-foreground">{t("settings.modelConfig.featureModels.features.COGNEE")}</Label>
+          <NifflerModelSelect
+            id="niffler-COGNEE"
+            value={overrides.COGNEE_LLM_MODEL ?? ""}
+            onChange={(value) => setOverrides((current) => ({ ...current, COGNEE_LLM_MODEL: value }))}
+            models={models}
+            savedValues={savedModelValues}
+            category="text"
+            placeholder={defaults.text || t("settings.modelConfig.niffler.useCategoryDefault")}
+          />
+          <Button type="button" size="sm" onClick={() => void handleSaveMappings("cognee", "settings.modelConfig.niffler.cogneeSaved")} disabled={saveMappings.isPending}>
+            {saveMappings.isPending ? <Loader2 className="size-3.5 animate-spin" /> : null}
+            {t("settings.modelConfig.featureModels.saveRow")}
+          </Button>
+        </div>
+
+        <div className="mt-4 border-t border-border/60 pt-4">
+          <h5 className="text-[11px] font-medium text-foreground">{t("settings.modelConfig.embeddingModel.title")}</h5>
+          <p className="mt-1 text-[11px] text-muted-foreground">{t("settings.modelConfig.embeddingModel.description")}</p>
+          <div className="mt-3 grid grid-cols-[minmax(0,1fr)_100px_100px_auto] items-start gap-2">
+            <NifflerModelSelect id="niffler-embedding" value={embeddingModel} onChange={(value) => { setEmbeddingModel(value); setEmbeddingDimensions(0); }} models={models} savedValues={savedModelValues} category="embedding" />
+            <Input type="number" min={1} value={embeddingDimensions || ""} onChange={(event) => setEmbeddingDimensions(Number(event.target.value) || 0)} placeholder={t("settings.modelConfig.embeddingModel.colDimension")} />
+            <Input type="number" min={1} value={embeddingBatchSize} onChange={(event) => setEmbeddingBatchSize(Number(event.target.value) || 10)} placeholder={t("settings.modelConfig.embeddingModel.batchSizePlaceholder")} />
+            <Button type="button" size="sm" variant="outline" onClick={handleProbeEmbedding} disabled={probeEmbedding.isPending}>
+              {probeEmbedding.isPending ? <Loader2 className="size-3.5 animate-spin" /> : null}
+              {t("settings.modelConfig.niffler.probe")}
             </Button>
-          ))}
+          </div>
+          {embeddingModel ? (
+            <p className={cn("mt-2 text-[11px]", embeddingDimensions === 1024 ? "text-emerald-400" : embeddingDimensions > 0 ? "text-amber-300" : "text-muted-foreground")}>
+              {embeddingDimensions === 1024
+                ? t("settings.modelConfig.niffler.embeddingCompatible")
+                : embeddingDimensions > 0
+                  ? t("settings.modelConfig.niffler.embeddingIncompatible", { dimensions: embeddingDimensions })
+                  : t("settings.modelConfig.niffler.embeddingUnknown")}
+            </p>
+          ) : null}
+          <p className="mt-2 text-[11px] leading-relaxed text-amber-300/80">{t("settings.modelConfig.embeddingModel.dimensionWarning")}</p>
+          <div className="mt-3 flex justify-end">
+            <Button type="button" size="sm" onClick={handleSaveEmbedding} disabled={saveEmbedding.isPending}>
+              {saveEmbedding.isPending ? <Loader2 className="size-3.5 animate-spin" /> : null}
+              {t("settings.modelConfig.embeddingModel.save")}
+            </Button>
+          </div>
         </div>
-        {(["image", "video", "audio"] as const).some((category) => !defaults[category]?.trim()) ? (
-          <p className="mt-3 text-[11px] text-amber-300/80">{t("settings.modelConfig.niffler.optionalMediaWarning")}</p>
-        ) : null}
-      </div>
+      </TabsContent>
 
-      <div className="rounded-md border border-border/70 p-3">
-        <h4 className="text-xs font-medium text-foreground">{t("settings.modelConfig.niffler.overridesTitle")}</h4>
-        <p className="mt-1 text-[11px] text-muted-foreground">{t("settings.modelConfig.niffler.overridesHint")}</p>
+      <TabsContent value="text" className="rounded-md border border-border/70 p-3">
+        <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">{modelsLoaded ? t("settings.modelConfig.niffler.catalogReady", { count: models.length }) : t("settings.modelConfig.niffler.catalogWaiting")}</p>
+        <div className="mt-3 grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2">
+          <NifflerModelSelect id="niffler-text-default" value={defaults.text ?? ""} onChange={(value) => setDefaults((current) => ({ ...current, text: value }))} models={models} savedValues={savedModelValues} category="text" />
+          <Button type="button" size="sm" variant="outline" disabled={!defaults.text?.trim()} onClick={() => applyCategory("text")}>
+            {t("settings.modelConfig.featureModels.applyToAll")}
+          </Button>
+        </div>
         <div className="mt-3 space-y-2">
-          {FEATURE_MODEL_GROUPS.map((group) => (
+          {textGroups.map((group) => (
             <section key={group.key} className="rounded-md border border-border/60">
-              <div className="border-b border-border/60 px-3 py-2">
-                <h5 className="text-[11px] font-medium text-foreground">
-                  {t(`settings.modelConfig.niffler.groups.${group.key}`)}
-                </h5>
-              </div>
+              <div className="border-b border-border/60 px-3 py-2"><h5 className="text-[11px] font-medium text-foreground">{t(`settings.modelConfig.niffler.groups.${group.key}`)}</h5></div>
               <div className="space-y-2 px-3 py-3">
-          {group.features.map((feature) => {
-            const slot = nifflerFeatureSlot(feature);
-            const category = feature.requiresVision ? "vision" : "text";
-            return (
-              <div key={slot} className="grid grid-cols-[minmax(150px,0.8fr)_minmax(0,1.2fr)] items-start gap-3">
-                <Label className="pt-2 text-[11px] text-muted-foreground">{t(`settings.modelConfig.niffler.features.${feature.id}`)}</Label>
-                <NifflerModelSelect id={`niffler-${feature.id}`} value={overrides[slot] ?? ""} onChange={(value) => setOverrides((current) => ({ ...current, [slot]: value }))} models={models} savedValues={savedModelValues} category={category} placeholder={defaults[category] || t("settings.modelConfig.niffler.useCategoryDefault")} />
-              </div>
-            );
-          })}
+                {group.features.map((feature) => {
+                  const slot = nifflerFeatureSlot(feature);
+                  return (
+                    <div key={slot} className="grid grid-cols-[minmax(170px,0.8fr)_minmax(0,1.2fr)] items-start gap-3">
+                      <Label className="pt-2 text-[11px] text-muted-foreground">{t(`settings.modelConfig.niffler.features.${feature.id}`)}</Label>
+                      <NifflerModelSelect id={`niffler-${feature.id}`} value={overrides[slot] ?? ""} onChange={(value) => setOverrides((current) => ({ ...current, [slot]: value }))} models={models} savedValues={savedModelValues} category="text" placeholder={defaults.text || t("settings.modelConfig.niffler.useCategoryDefault")} />
+                    </div>
+                  );
+                })}
               </div>
             </section>
           ))}
-          {MEDIA_MODEL_ROWS.map((row) => (
-            <div key={row.model} className="grid grid-cols-[minmax(150px,0.8fr)_minmax(0,1.2fr)] items-start gap-3">
-              <Label className="pt-2 text-[11px] text-muted-foreground">{t(`settings.modelConfig.mediaModels.types.${row.kind}`)} �?{row.model}</Label>
-              <NifflerModelSelect id={`niffler-media-${row.model}`} value={overrides[row.model] ?? ""} onChange={(value) => setOverrides((current) => ({ ...current, [row.model]: value }))} models={models} savedValues={savedModelValues} category={row.kind} placeholder={defaults[row.kind] || t("settings.modelConfig.niffler.useCategoryDefault")} />
+        </div>
+        <div className="mt-3 flex justify-end"><Button type="button" size="sm" onClick={() => void handleSaveMappings("text", "settings.modelConfig.niffler.textSaved")} disabled={saveMappings.isPending}>{saveMappings.isPending ? <Loader2 className="size-3.5 animate-spin" /> : null}{t("settings.modelConfig.featureModels.save")}</Button></div>
+      </TabsContent>
+
+      <TabsContent value="vision" className="rounded-md border border-border/70 p-3">
+        <p className="mt-1 text-[11px] text-amber-300/80">{t("settings.modelConfig.featureModels.visionRequiredHint")}</p>
+        <div className="mt-3 grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2">
+          <NifflerModelSelect id="niffler-vision-default" value={defaults.vision ?? ""} onChange={(value) => setDefaults((current) => ({ ...current, vision: value }))} models={models} savedValues={savedModelValues} category="vision" />
+          <Button type="button" size="sm" variant="outline" disabled={!defaults.vision?.trim()} onClick={() => applyCategory("vision")}>{t("settings.modelConfig.featureModels.applyToAll")}</Button>
+        </div>
+        <div className="mt-3 space-y-2">
+          {visionGroups.map((group) => (
+            <section key={group.key} className="rounded-md border border-border/60">
+              <div className="border-b border-border/60 px-3 py-2">
+                <h5 className="text-[11px] font-medium text-foreground">{t(`settings.modelConfig.niffler.groups.${group.key}`)}</h5>
+              </div>
+              <div className="space-y-2 px-3 py-3">
+                {group.features.map((feature) => {
+                  const slot = nifflerFeatureSlot(feature);
+                  return (
+                    <div key={slot} className="grid grid-cols-[minmax(170px,0.8fr)_minmax(0,1.2fr)] items-start gap-3">
+                      <Label className="pt-2 text-[11px] text-muted-foreground">{t(`settings.modelConfig.niffler.features.${feature.id}`)}</Label>
+                      <NifflerModelSelect id={`niffler-${feature.id}`} value={overrides[slot] ?? ""} onChange={(value) => setOverrides((current) => ({ ...current, [slot]: value }))} models={models} savedValues={savedModelValues} category="vision" placeholder={defaults.vision || t("settings.modelConfig.niffler.useCategoryDefault")} />
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          ))}
+        </div>
+        <div className="mt-3 flex justify-end"><Button type="button" size="sm" onClick={() => void handleSaveMappings("vision", "settings.modelConfig.niffler.visionSaved")} disabled={saveMappings.isPending}>{saveMappings.isPending ? <Loader2 className="size-3.5 animate-spin" /> : null}{t("settings.modelConfig.featureModels.save")}</Button></div>
+      </TabsContent>
+
+      <TabsContent value="media" className="rounded-md border border-border/70 p-3">
+        <p className="mt-1 text-[11px] text-muted-foreground">{t("settings.modelConfig.niffler.mediaDescription")}</p>
+        <div className="mt-3 grid grid-cols-3 gap-3">
+          {(["image", "video", "audio"] as const).map((category) => (
+            <div key={category}>
+              <Label className="mb-1.5 text-[11px] text-muted-foreground">{t(`settings.modelConfig.niffler.categories.${category}`)}</Label>
+              <NifflerModelSelect id={`niffler-${category}-default`} value={defaults[category] ?? ""} onChange={(value) => setDefaults((current) => ({ ...current, [category]: value }))} models={models} savedValues={savedModelValues} category={category} />
+              <Button className="mt-2 w-full" type="button" size="sm" variant="outline" disabled={!defaults[category]?.trim()} onClick={() => applyCategory(category)}>{t("settings.modelConfig.featureModels.applyToAll")}</Button>
             </div>
           ))}
         </div>
-      </div>
-
-      <div className="rounded-md border border-border/70 p-3">
-        <h4 className="text-xs font-medium text-foreground">Embedding</h4>
-        <div className="mt-3 grid grid-cols-[minmax(0,1fr)_100px_100px_auto] items-start gap-2">
-          <NifflerModelSelect id="niffler-embedding" value={embeddingModel} onChange={(value) => { setEmbeddingModel(value); setEmbeddingDimensions(0); }} models={models} savedValues={savedModelValues} category="embedding" />
-          <Input type="number" min={1} value={embeddingDimensions || ""} onChange={(event) => setEmbeddingDimensions(Number(event.target.value) || 0)} placeholder="dimensions" />
-          <Input type="number" min={1} value={embeddingBatchSize} onChange={(event) => setEmbeddingBatchSize(Number(event.target.value) || 10)} />
-          <Button type="button" size="sm" variant="outline" onClick={handleProbeEmbedding} disabled={probeEmbedding.isPending}>
-            {probeEmbedding.isPending ? <Loader2 className="size-3.5 animate-spin" /> : null}
-            {t("settings.modelConfig.niffler.probe")}
-          </Button>
+        <div className="mt-4 space-y-4">
+          {(["image", "video", "audio"] as const).map((category) => (
+            <section key={category} className="rounded-md border border-border/60 px-3 py-3">
+              <h5 className="text-[11px] font-medium text-foreground">{t(`settings.modelConfig.mediaModels.types.${category}`)}</h5>
+              <div className="mt-2 space-y-2">
+                {MEDIA_MODEL_ROWS.filter((row) => row.kind === category).map((row) => (
+                  <div key={row.model} className="grid grid-cols-[minmax(170px,0.8fr)_minmax(0,1.2fr)] items-start gap-3">
+                    <Label className="pt-2 text-[11px] text-muted-foreground">{row.model}</Label>
+                    <NifflerModelSelect id={`niffler-media-${row.model}`} value={overrides[row.model] ?? ""} onChange={(value) => setOverrides((current) => ({ ...current, [row.model]: value }))} models={models} savedValues={savedModelValues} category={row.kind} placeholder={defaults[row.kind] || t("settings.modelConfig.niffler.useCategoryDefault")} />
+                  </div>
+                ))}
+              </div>
+            </section>
+          ))}
         </div>
-        {embeddingModel ? (
-          <p className={cn("mt-2 text-[11px]", embeddingDimensions === 1024 ? "text-emerald-400" : embeddingDimensions > 0 ? "text-amber-300" : "text-muted-foreground")}>
-            {embeddingDimensions === 1024
-              ? t("settings.modelConfig.niffler.embeddingCompatible")
-              : embeddingDimensions > 0
-                ? t("settings.modelConfig.niffler.embeddingIncompatible", { dimensions: embeddingDimensions })
-                : t("settings.modelConfig.niffler.embeddingUnknown")}
-          </p>
-        ) : null}
-      </div>
-
-      <div className="flex justify-end">
-        <Button
-          type="button"
-          size="sm"
-          onClick={handleSave}
-          disabled={loading || saveNiffler.isPending}
-        >
-          {saveNiffler.isPending ? (
-            <Loader2 className="size-3.5 animate-spin" />
-          ) : null}
-          {t("settings.modelConfig.niffler.save")}
-        </Button>
-      </div>
+        {(["image", "video", "audio"] as const).some((category) => !defaults[category]?.trim()) ? <p className="mt-3 text-[11px] text-amber-300/80">{t("settings.modelConfig.niffler.optionalMediaWarning")}</p> : null}
+        <div className="mt-3 flex justify-end"><Button type="button" size="sm" onClick={() => void handleSaveMappings("media", "settings.modelConfig.niffler.mediaSaved")} disabled={saveMappings.isPending}>{saveMappings.isPending ? <Loader2 className="size-3.5 animate-spin" /> : null}{t("settings.modelConfig.mediaModels.save")}</Button></div>
+      </TabsContent>
+      </Tabs>
     </div>
   );
 }
@@ -1000,7 +1119,7 @@ function CustomGatewayPanel({
   );
 }
 
-// 闁告梻鍠曢崗妯何熼垾宕団偓鐑藉及閻樿尙娈告慨锝呯箺椤㈡垿鎯冮崟顏嗙憦闁告帗顨嗛悥锟犲冀绾绐楅柛鏃傚枙閸?| 濞撴碍绋戠花鏌ュ�?| 婵☆垪鈧磭鈧兘宕ュ鍥嗙偤濡撮崒婵勨偓鍐╁緞缂堢姷鐟㈤悶娑樿嫰閸欙繝鎮介妸銉﹀€卞☉鎾亾婵☆垪鍓濆妯荤閵夈儺鍤犲缁樺姂�?
+// Shared three-column layout for feature name, provider, and model mapping.
 const FEATURE_ROW_GRID =
   "grid grid-cols-[minmax(0,1fr)_150px_minmax(0,1fr)] items-center gap-3";
 
@@ -1162,7 +1281,7 @@ function FeatureModelsBlock({
     }
   }, [addFeatureProviderChannel, savedProviderChannels, savedProviderChannelsKey, updateFeatureProviderChannel]);
 
-  // 闁硅泛锕ゆ慨娑㈡嚄閸婄噥鏀介柟?provider 闁告帒妫涚划宥夊箯閸忕厧鐏囨繛鎾跺█娴滈箖鏁嶅鐣俤elMapping = { DC闁告劕鎳橀崕鏉懳熼垾宕団偓鐑藉�? 濞戞挸锕ラ悥璺何熼垾宕団偓鐑藉触?}�?
+  // Group feature mappings by provider before saving channel configuration.
   const buildChannels = (): CustomChannelInput[] => {
     const byProvider = new Map<FeatureModelProvider, Record<string, string>>();
     for (const group of FEATURE_MODEL_GROUPS) {
@@ -2276,7 +2395,7 @@ function FeatureModelCapabilitySection({
         </Button>
       </div>
 
-      {/* 閻炴稏鍔岄妵鏃堟晬濮橆剙顫犻�?/ 濞撴碍绋戠花鏌ュ�?/ 濞戞挸锕ラ悥璺何熼垾宕団偓鐑藉触瀹ュ繒绀勫☉鎾崇凹缁楀懘寮涵鍜佹斀闁哄秴鎳忛悧鍝モ偓闈涚秺缂嶅牓鏁?*/}
+      {/* Provider and model selectors share the feature-row grid. */}
       <div
         className={cn(
           FEATURE_ROW_GRID,

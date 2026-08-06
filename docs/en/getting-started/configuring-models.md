@@ -38,7 +38,7 @@ Grouped by purpose: text (Hermes/Cognee/the various planners/normalizers, etc.),
 
 > When using a DC official key, skip this section — RelayClaw already has everything configured.
 
-After changing the key or channel, new clients use the new settings. Hermes rotates its worker automatically. If Cognee has already initialized in the current process, restart DramaClaw before using the novel knowledge base again.
+After changing the key or channel, new clients use the new settings. Hermes rotates its worker automatically. Cognee refreshes its Niffler credentials and model routing before opening a project graph, so a DramaClaw restart is not required.
 
 ### Reference media (optional)
 

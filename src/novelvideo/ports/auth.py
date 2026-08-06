@@ -15,6 +15,10 @@ class AuthPort(Protocol):
 
     async def list_niffler_api_keys(self, raw_cookie: str, user_id: str) -> list[dict]: ...
 
+    async def list_niffler_available_models(
+        self, raw_cookie: str, user_id: str
+    ) -> list[dict]: ...
+
     async def select_niffler_api_key(self, raw_cookie: str, user_id: str, key_id: str) -> dict: ...
 
 

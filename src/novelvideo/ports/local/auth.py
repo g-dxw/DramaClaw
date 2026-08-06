@@ -23,6 +23,7 @@ from novelvideo.ports.auth_contract import (
 )
 
 _CURRENT_NIFFLER_KEY: contextvars.ContextVar[str] = contextvars.ContextVar("current_niffler_key", default="")
+_CURRENT_NIFFLER_USER_ID: contextvars.ContextVar[str] = contextvars.ContextVar("current_niffler_user_id", default="")
 logger = logging.getLogger("novelvideo.auth.niffler")
 DRAMACLAW_KEY_NAME = "DramaClaw"
 DRAMACLAW_KEY_MARKER = "dramaclaw"
@@ -32,11 +33,24 @@ def current_niffler_api_key() -> str:
     return _CURRENT_NIFFLER_KEY.get()
 
 
+def current_niffler_user_id() -> str:
+    return _CURRENT_NIFFLER_USER_ID.get()
+
+
+def _mask_api_key(value: str) -> str:
+    clean = str(value or "").strip()
+    if len(clean) <= 10:
+        return "*" * len(clean)
+    return f"{clean[:4]}...{clean[-4:]}"
+
+
 def activate_niffler_user(user_id: str) -> None:
     """Load a user's encrypted Niffler key into the current task context."""
     if not user_id:
         _CURRENT_NIFFLER_KEY.set("")
+        _CURRENT_NIFFLER_USER_ID.set("")
         return
+    _CURRENT_NIFFLER_USER_ID.set(str(user_id).strip())
     from novelvideo import config
     path = Path(config.STATE_DIR) / "local" / "settings.db"
     try:
@@ -173,15 +187,41 @@ class FileAuthPort:
                 items = items.get("data") or items.get("api_keys") or items.get("keys") or items.get("items") or []
         else:
             items = []
-        for item in items if isinstance(items, list) else []:
-            if not isinstance(item, dict):
-                continue
-            status = str(item.get("status") or ("active" if item.get("is_active", True) else "disabled")).strip().lower()
-            if status != "active":
-                continue
+        active_items = [
+            item
+            for item in items
+            if isinstance(item, dict)
+            and str(item.get("status") or ("active" if item.get("is_active", True) else "disabled"))
+            .strip()
+            .lower()
+            == "active"
+            and str(item.get("id") or "").strip()
+        ]
+        preferred_key_id = ""
+        try:
+            with sqlite3.connect(self._db_path) as db:
+                row = db.execute(
+                    "SELECT api_key_id FROM dramaclaw_niffler_bindings "
+                    "WHERE niffler_user_id = ? AND status = 'active'",
+                    (user_id,),
+                ).fetchone()
+            preferred_key_id = str(row[0] or "").strip() if row else ""
+        except sqlite3.Error:
+            preferred_key_id = ""
+
+        def is_dramaclaw_key(item: dict) -> bool:
+            feature_settings = item.get("feature_settings")
+            if isinstance(feature_settings, dict) and feature_settings.get("dramaclaw") is True:
+                return True
+            return str(item.get("name") or "").strip().lower() == "dramaclaw"
+
+        active_items.sort(
+            key=lambda item: (
+                0 if str(item.get("id")) == preferred_key_id else 1 if is_dramaclaw_key(item) else 2
+            )
+        )
+        for item in active_items:
             key_id = str(item.get("id") or "")
-            if not key_id:
-                continue
             detail = await client.get(f"/api/users/me/api-keys/{key_id}?include_key=true", headers=auth, cookies=cookies)
             logger.info("Niffler key detail status=%s user=%s key_id=%s", detail.status_code, user_id, key_id)
             detail.raise_for_status()
@@ -190,8 +230,9 @@ class FileAuthPort:
                 detail_data = detail_data["data"]
             key = detail_data.get("key") or detail_data.get("api_key")
             if key:
-                # Reuse the user's first active Niffler key. DramaClaw must
-                # not create an extra account key as a side effect of login.
+                # Keep the user's explicit selection across login. Otherwise
+                # prefer the DramaClaw-marked key before falling back to the
+                # first active key. Login must not create an account key.
                 return key_id, str(key)
         raise RuntimeError("Niffler account has no active API key")
 
@@ -253,6 +294,44 @@ class FileAuthPort:
             result.append({"id": key_id, "name": str(item.get("name") or key_id), "status": str(item.get("status") or ("active" if item.get("is_active", True) else "disabled")), "createdAt": item.get("created_at") or item.get("createdAt"), "expiresAt": item.get("expires_at") or item.get("expiresAt"), "keyPreview": key_preview, "selected": key_id == selected_id})
         return result
 
+    async def list_niffler_available_models(
+        self, raw_cookie: str, user_id: str
+    ) -> list[dict]:
+        record = self._session_record(raw_cookie)
+        if str(record.get("niffler_user_id") or record.get("id")) != str(user_id):
+            raise AuthError(AuthFailureReason.INVALID, "Niffler session user mismatch")
+
+        limit = 1000
+        skip = 0
+        result: list[dict] = []
+        async with httpx.AsyncClient(
+            base_url=self._niffler_base(), timeout=15.0, trust_env=False
+        ) as client:
+            while True:
+                response = await client.get(
+                    "/api/users/me/available-models",
+                    params={"skip": skip, "limit": limit},
+                    headers=self._session_headers(record),
+                )
+                response.raise_for_status()
+                payload = response.json()
+                if isinstance(payload, dict) and isinstance(payload.get("data"), dict):
+                    payload = payload["data"]
+                if not isinstance(payload, dict):
+                    raise RuntimeError("Niffler returned an invalid available-models response")
+                items = payload.get("models") or payload.get("items") or []
+                if not isinstance(items, list):
+                    raise RuntimeError("Niffler returned an invalid available-models list")
+                page = [item for item in items if isinstance(item, dict)]
+                result.extend(page)
+                total = payload.get("total")
+                if not page or len(page) < limit:
+                    break
+                if isinstance(total, int) and len(result) >= total:
+                    break
+                skip += len(page)
+        return result
+
     async def select_niffler_api_key(self, raw_cookie: str, user_id: str, key_id: str) -> dict:
         record = self._session_record(raw_cookie)
         if str(record.get("niffler_user_id") or record.get("id")) != str(user_id):
@@ -268,13 +347,17 @@ class FileAuthPort:
         selected_key = str(payload.get("key") or payload.get("api_key") or "").strip()
         if not selected_key:
             raise RuntimeError("Niffler did not return the selected API key")
-        from novelvideo.model_gateway_settings import get_niffler_settings, save_niffler_gateway
-        settings = get_niffler_settings(); embedding = settings.get("embedding") or {}
-        save_niffler_gateway(base_url=str(settings.get("baseUrl") or ""), api_key=selected_key, defaults=settings.get("defaults") or {}, overrides=settings.get("overrides") or {}, embedding_model=str(embedding.get("model") or ""), embedding_dimensions=int(embedding.get("dimensions") or 0), embedding_batch_size=int(embedding.get("batchSize") or 10), activate=True)
         with sqlite3.connect(self._db_path) as db:
             encrypted = self._fernet().encrypt(selected_key.encode()).decode()
-            db.execute("UPDATE dramaclaw_niffler_bindings SET api_key_id = ?, api_key_ciphertext = ?, updated_at = ? WHERE niffler_user_id = ?", (str(key_id), encrypted, time.time(), user_id)); db.commit()
+            db.execute(
+                "UPDATE dramaclaw_niffler_bindings "
+                "SET api_key_id = ?, api_key_ciphertext = ?, updated_at = ? "
+                "WHERE niffler_user_id = ?",
+                (str(key_id), encrypted, time.time(), user_id),
+            )
+            db.commit()
         _CURRENT_NIFFLER_KEY.set(selected_key)
+        _CURRENT_NIFFLER_USER_ID.set(str(user_id))
         return {"id": str(key_id), "keyPreview": _mask_api_key(selected_key)}
 
     def _public_user(self, user: dict) -> dict:
@@ -325,11 +408,13 @@ class FileAuthPort:
                 if not str(record.get("niffler_api_key") or "").strip():
                     raise AuthError(AuthFailureReason.REVOKED, "Please rebind DramaClaw")
                 _CURRENT_NIFFLER_KEY.set(str(record.get("niffler_api_key") or ""))
+                _CURRENT_NIFFLER_USER_ID.set(niffler_user_id)
                 return self._public_user(record)
         if os.environ.get("DRAMACLAW_AUTH_REQUIRED", "0").strip().lower() in {"1", "true", "yes", "on"}:
             raise AuthError(AuthFailureReason.MISSING if not raw_cookie else AuthFailureReason.INVALID, "Niffler session required")
         username = os.environ.get("ST_LOCAL_USERNAME", "").strip() or "local"
         _CURRENT_NIFFLER_KEY.set("")
+        _CURRENT_NIFFLER_USER_ID.set("local")
         return AuthenticatedUser(id="local", username=username, role="owner").to_legacy_dict()
 
     async def _validate_niffler_session(self, record: dict) -> None:

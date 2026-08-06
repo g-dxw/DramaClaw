@@ -351,12 +351,12 @@ _active_gateway_fingerprint: str | None = None
 
 
 def cognee_gateway_restart_required() -> bool:
-    """Return whether CE settings changed after Cognee was initialized."""
-    return bool(
-        is_ce_effective()
-        and _active_gateway_fingerprint
-        and _active_gateway_fingerprint != _current_gateway_fingerprint()
-    )
+    """Compatibility status for callers that used to require a process restart.
+
+    Cognee is reconfigured by ``init_cognee`` immediately before project graph
+    access, so a changed CE/Niffler fingerprint is now refreshable in-process.
+    """
+    return False
 
 
 def _resolve_llm_api_key(llm_provider: str, llm_model: str) -> str:
@@ -1066,7 +1066,7 @@ def _apply_embedding_env(llm_provider: str, api_key: str) -> tuple[str, str, str
 
 
 llm_provider = _resolve_llm_provider()
-from novelvideo.config import get_newapi_text_model_name
+from novelvideo.config import get_newapi_text_model_name  # noqa: E402
 
 llm_model = _normalize_llm_model(
     llm_provider,
@@ -1115,9 +1115,9 @@ if COGNEE_AVAILABLE and is_ce_effective() and api_key:
 def init_cognee() -> None:
     """初始化 Cognee 配置。
 
-    CE 从 settings.db 解析网关，EE 从启动环境解析网关。Cognee 本身要求
-    通过进程环境初始化第三方客户端，因此该桥接只允许在进程启动配置未变化
-    时重复执行；CE 配置变化后必须重启。
+    CE 从当前请求/任务上下文解析 Niffler 网关和模型，EE 从启动环境解析网关。
+    Cognee 的配置对象和 LiteLLM 缓存会在每次真正打开项目图谱前刷新，因此
+    用户登录、切换 Niffler Key 或保存模型默认值后，不再强制重启 DramaClaw。
 
     重要：必须在导入 cognee 之前设置环境变量，因为 Cognee 在导入时会读取环境变量。
 
@@ -1130,12 +1130,6 @@ def init_cognee() -> None:
 
     if not COGNEE_AVAILABLE:
         raise ImportError("cognee is not installed. Run: pip install cognee")
-    if cognee_gateway_restart_required():
-        raise RuntimeError(
-            "模型网关配置已更新，Cognee 仍持有启动时的旧配置；"
-            "请重启 DramaClaw 后再使用小说知识库。"
-        )
-
     llm_provider = _resolve_llm_provider()
 
     api_key = _resolve_llm_api_key(

@@ -14,7 +14,6 @@ import {
   ChevronRight,
   Languages,
   LogOut,
-  X,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { AvatarUploadDialog } from "@/components/account/avatar-upload-dialog";
@@ -59,7 +58,6 @@ export function Header() {
   const [avatarDialogOpen, setAvatarDialogOpen] = useState(false);
   const [accountPanelOpen, setAccountPanelOpen] = useState(false);
   const [accountPanelVisible, setAccountPanelVisible] = useState(false);
-  const [settingsWarningBubbleDismissed, setSettingsWarningBubbleDismissed] = useState(false);
   const [accountPanelPosition, setAccountPanelPosition] = useState<{ top: number; right: number }>({
     top: 56,
     right: 16,
@@ -106,7 +104,7 @@ export function Header() {
   );
   const settingsWarningBubble = useFloatingBubblePosition(
     settingsAnchorRef,
-    hasSettingsWarning && !settingsOpen && !settingsWarningBubbleDismissed,
+    hasSettingsWarning && !settingsOpen,
   );
   const project = params.project ?? null;
 
@@ -117,13 +115,6 @@ export function Header() {
       clearAccountOpenFrame();
     };
   }, []);
-
-
-  useEffect(() => {
-    if (!hasSettingsWarning) {
-      setSettingsWarningBubbleDismissed(false);
-    }
-  }, [hasSettingsWarning]);
 
   const handleCompanionConfirm = (
     selection: CompanionSelection,
@@ -383,10 +374,12 @@ export function Header() {
       {ceRuntime ? <SettingsDialog open={settingsOpen} onOpenChange={setSettingsOpen} /> : null}
       {settingsWarningBubble
         ? createPortal(
-            <div
-              className="fixed z-[9999] w-[112px] rounded-md border border-amber-400/45 bg-amber-400 py-1 pl-2 pr-6 text-[11px] font-medium leading-none text-black shadow-[0_8px_22px_rgba(0,0,0,0.36),0_0_12px_rgba(251,191,36,0.28)]"
+            <button
+              type="button"
+              className="fixed z-[9999] w-[148px] rounded-md border border-amber-400/45 bg-amber-400 px-2 py-1 text-[11px] font-medium leading-none text-black shadow-[0_8px_22px_rgba(0,0,0,0.36),0_0_12px_rgba(251,191,36,0.28)]"
               style={{ left: settingsWarningBubble.left, top: settingsWarningBubble.top }}
-              role="status"
+              onClick={() => setSettingsOpen(true)}
+              aria-label={t("header.openSettingsWarning")}
             >
               <span
                 className="absolute -top-[4px] size-2 rotate-45 border-l border-t border-amber-400/45 bg-amber-400"
@@ -394,15 +387,10 @@ export function Header() {
                 aria-hidden="true"
               />
               <span className="block truncate">{t("header.settingsWarningBubble")}</span>
-              <button
-                type="button"
-                className="absolute right-1 top-1/2 flex size-4 -translate-y-1/2 items-center justify-center rounded-full text-black/70 transition-colors hover:bg-black/10 hover:text-black"
-                aria-label={t("header.dismissSettingsWarningBubble")}
-                onClick={() => setSettingsWarningBubbleDismissed(true)}
-              >
-                <X className="size-3" strokeWidth={3} />
-              </button>
-            </div>,
+              <span className="mt-1 block text-[10px] underline underline-offset-2">
+                {t("header.settings")}
+              </span>
+            </button>,
             document.body,
           )
         : null}

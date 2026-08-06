@@ -87,6 +87,83 @@ async def test_login_reuses_existing_dramaclaw_key(monkeypatch, tmp_path):
 
 @pytest.mark.asyncio
 @respx.mock
+async def test_login_prefers_dramaclaw_key_over_another_active_key(monkeypatch, tmp_path):
+    _isolate(monkeypatch, tmp_path)
+    respx.post("http://niffler.test/api/auth/login").mock(
+        return_value=Response(200, json={"access_token": "n-token", "user_id": "n-1", "username": "alice"})
+    )
+    respx.get("http://niffler.test/api/auth/me").mock(
+        return_value=Response(200, json={"id": "n-1", "username": "alice", "role": "user"})
+    )
+    respx.get("http://niffler.test/api/users/me/api-keys").mock(
+        return_value=Response(
+            200,
+            json={
+                "data": [
+                    {"id": "chat-key", "name": "Chat", "status": "active"},
+                    {
+                        "id": "dramaclaw-key",
+                        "name": "DramaClaw",
+                        "status": "active",
+                        "feature_settings": {"dramaclaw": True},
+                    },
+                ]
+            },
+        )
+    )
+    chat_detail = respx.get("http://niffler.test/api/users/me/api-keys/chat-key").mock(
+        return_value=Response(200, json={"id": "chat-key", "key": "sk-chat"})
+    )
+    dramaclaw_detail = respx.get("http://niffler.test/api/users/me/api-keys/dramaclaw-key").mock(
+        return_value=Response(200, json={"id": "dramaclaw-key", "key": "sk-dramaclaw"})
+    )
+
+    session, _ = await FileAuthPort().login("alice", "password")
+
+    assert session.startswith("niffler-")
+    assert dramaclaw_detail.called
+    assert not chat_detail.called
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_available_models_use_niffler_user_session(monkeypatch, tmp_path):
+    _isolate(monkeypatch, tmp_path)
+    available = respx.get(
+        "http://niffler.test/api/users/me/available-models",
+        params={"skip": 0, "limit": 1000},
+    ).mock(
+        return_value=Response(
+            200,
+            json={
+                "models": [
+                    {
+                        "id": "model-record-1",
+                        "name": "image-real",
+                        "supported_capabilities": ["image_generation"],
+                    }
+                ],
+                "total": 1,
+            },
+        )
+    )
+    port = FileAuthPort()
+    port._sessions["session-1"] = {
+        "id": "n-1",
+        "niffler_user_id": "n-1",
+        "niffler_session": "n-token",
+        "niffler_device_id": "device-1",
+    }
+
+    models = await port.list_niffler_available_models("session-1", "n-1")
+
+    assert models[0]["name"] == "image-real"
+    assert available.calls[0].request.headers["authorization"] == "Bearer n-token"
+    assert available.calls[0].request.headers["x-client-device-id"] == "device-1"
+
+
+@pytest.mark.asyncio
+@respx.mock
 async def test_invalid_niffler_login_raises_invalid(monkeypatch, tmp_path):
     _isolate(monkeypatch, tmp_path)
     respx.post("http://niffler.test/api/auth/login").mock(return_value=Response(401, json={"detail": "invalid credentials"}))
